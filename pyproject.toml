@@ -1,0 +1,67 @@
+[build-system]
+# hatchling: pure-Python backend, PEP 621 metadata, src layout and py.typed work
+# without extra configuration, and the sdist contents are listed explicitly below.
+# Pinned exactly so a release build is reproducible; raise it deliberately.
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "purpleume"
+dynamic = ["version"]
+description = "Server SDK for purpleUMe: connection tokens, REST API client, webhook verification."
+readme = "README.md"
+requires-python = ">=3.9"
+# PEP 639 (hatchling >= 1.27): an SPDX expression plus the files to ship in
+# .dist-info/licenses/ of the wheel and at the root of the sdist.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Purple Computer, Inc.", email = "support@purpleume.com" }]
+keywords = ["purpleume", "webrtc", "sfu", "video", "jwt", "webhook"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Conferencing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+async = ["httpx>=0.24,<1"]
+dev = [
+    "pytest==9.2.0",
+    "mypy==2.4.1",
+    "build==1.6.1",
+    "httpx==0.28.1",
+]
+
+[project.urls]
+Homepage = "https://purpleume.com"
+Documentation = "https://purpleume.com/docs"
+
+[tool.hatch.version]
+path = "src/purpleume/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/purpleume"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/examples", "/README.md", "/LICENSE", "/NOTICE", "/pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.mypy]
+strict = true
+# mypy 2.x cannot target 3.9 any more; 3.10 is the oldest it checks against.
+python_version = "3.10"
+files = ["src/purpleume", "tests", "examples"]

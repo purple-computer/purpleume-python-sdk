@@ -1,0 +1,167 @@
+"""purpleUMe server SDK for Python.
+
+Three things, all for use on *your server* (never ship the API secret to a
+browser or a mobile app):
+
+* connection tokens signed locally: :class:`AccessToken`, :func:`create_token`
+* the REST API: :class:`Client` (standard library only) and
+  :class:`AsyncClient` (needs ``httpx``: ``pip install "purpleume[async]"``)
+* webhooks: :func:`verify_webhook` and typed :class:`Event` objects
+
+This SDK does not send or receive media; that is what the Web, iOS and
+Android SDKs do.
+"""
+
+from __future__ import annotations
+
+from ._version import __version__
+from .async_client import AsyncClient
+from .client import Client
+from .errors import (
+    APIConnectionError,
+    APIError,
+    AuthenticationError,
+    ConflictError,
+    ErrorCode,
+    InvalidRequestError,
+    NotFoundError,
+    PermissionDeniedError,
+    PurpleumeError,
+    RateLimitError,
+    ServerError,
+    ValidationError,
+    WebhookSignatureError,
+)
+from .events import (
+    EVENT_TYPES,
+    Event,
+    EventData,
+    FreeTierThresholdData,
+    ModerationAvailabilityData,
+    ModerationFlaggedData,
+    ParticipantEventData,
+    RoomEventData,
+    RoomUsage,
+    TrackEventData,
+    UnknownEventData,
+    WebhookTestData,
+    parse_event,
+)
+from .models import (
+    FreeTier,
+    ModerationIncident,
+    ModerationSettings,
+    Page,
+    Participant,
+    ParticipantRef,
+    Region,
+    RegionCore,
+    RegionEdge,
+    RegionModeration,
+    Room,
+    RoomRef,
+    TokenResponse,
+    Track,
+    TrackRef,
+    UsagePeriod,
+    UsageReport,
+    UsageTotals,
+    WebhookDelivery,
+    WebhookEndpoint,
+    WebhookEndpointWithSecret,
+)
+from .token import (
+    AccessToken,
+    DecodedToken,
+    Grants,
+    create_token,
+    decode_token,
+    derive_public_key,
+    derive_signing_seed,
+    derive_verify_key,
+    key_id_from_secret,
+    sign_claims,
+)
+from .webhook import (
+    DEFAULT_TOLERANCE,
+    EVENT_ID_HEADER,
+    SIGNATURE_HEADER,
+    sign_webhook,
+    verify_signature,
+    verify_webhook,
+    verify_webhook_request,
+)
+
+__all__ = [
+    "__version__",
+    # tokens
+    "AccessToken",
+    "Grants",
+    "DecodedToken",
+    "create_token",
+    "decode_token",
+    "sign_claims",
+    "derive_verify_key",
+    "derive_signing_seed",
+    "derive_public_key",
+    "key_id_from_secret",
+    # REST
+    "Client",
+    "AsyncClient",
+    "Page",
+    "TokenResponse",
+    "Region",
+    "RegionCore",
+    "RegionEdge",
+    "RegionModeration",
+    "Room",
+    "Participant",
+    "Track",
+    "UsageReport",
+    "UsagePeriod",
+    "UsageTotals",
+    "FreeTier",
+    "WebhookEndpoint",
+    "WebhookEndpointWithSecret",
+    "WebhookDelivery",
+    "ModerationSettings",
+    "ModerationIncident",
+    "RoomRef",
+    "ParticipantRef",
+    "TrackRef",
+    # webhooks
+    "verify_webhook",
+    "verify_webhook_request",
+    "verify_signature",
+    "sign_webhook",
+    "SIGNATURE_HEADER",
+    "EVENT_ID_HEADER",
+    "DEFAULT_TOLERANCE",
+    "Event",
+    "EventData",
+    "EVENT_TYPES",
+    "RoomEventData",
+    "RoomUsage",
+    "ParticipantEventData",
+    "TrackEventData",
+    "ModerationFlaggedData",
+    "ModerationAvailabilityData",
+    "FreeTierThresholdData",
+    "WebhookTestData",
+    "UnknownEventData",
+    "parse_event",
+    # errors
+    "ErrorCode",
+    "PurpleumeError",
+    "ValidationError",
+    "APIError",
+    "InvalidRequestError",
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "NotFoundError",
+    "ConflictError",
+    "RateLimitError",
+    "ServerError",
+    "APIConnectionError",
+    "WebhookSignatureError",
+]
