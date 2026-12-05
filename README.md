@@ -1,5 +1,7 @@
 # purpleume (Python server SDK)
 
+> **HS256 tokens are no longer accepted (since 2026-12-05).** Do not use `algorithm="HS256"`; the default, EdDSA, works. The next release removes the option.
+
 Server-side helpers for [purpleUMe](https://purpleume.com), real-time video (SFU) with built-in
 video moderation:
 
@@ -68,7 +70,8 @@ from it: `verify_key = HMAC-SHA256(secret, "rtc-token-v1")`, then the 32-byte se
 key (`tokens.public_key`, `derive_public_key`), which verifies tokens but cannot create them. The
 SDK has no dependencies: Ed25519 (RFC 8032) is implemented in pure Python in `purpleume._ed25519`
 and checked against the RFC's test vectors. `AccessToken(secret, algorithm="HS256")` signs the
-legacy HS256 format, which the platform accepts only during a transition period; use the default.
+legacy HS256 format, which **the platform no longer accepts (since 2026-12-05): such tokens are
+refused when joining a room.** Use the default.
 
 ## Mint a token for WHIP ingest (OBS, GStreamer, FFmpeg)
 
