@@ -17,7 +17,7 @@ import re
 import time
 from typing import List, Mapping, Optional, Sequence, Union
 
-from .errors import WebhookSignatureError
+from .errors import ValidationError, WebhookSignatureError
 from .events import Event
 
 __all__ = [
@@ -42,6 +42,14 @@ DEFAULT_TOLERANCE = 300
 _MAX_SIGNATURES = 8
 _INT_RE = re.compile(r"[+-]?[0-9]{1,19}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _check_secret(secret: object) -> None:
+    # An empty key would still "verify" a signature made with an empty key, so
+    # a missing environment variable must fail loudly as a configuration
+    # error (like the Go and Node SDKs), not as a bad delivery.
+    if not isinstance(secret, str) or not secret:
+        raise ValidationError("the webhook signing secret is empty")
 
 
 def _mac(secret: str, timestamp: int, body: bytes) -> bytes:
@@ -83,10 +91,12 @@ def verify_signature(
 
     ``tolerance`` is in seconds and applies in both directions (stale and
     future timestamps are rejected); a value <= 0 means the default of 300.
+    An empty ``secret`` is a configuration error: :class:`ValidationError`.
     """
+    _check_secret(secret)
     body = _body_bytes(raw_body)
-    if not isinstance(signature_header, str) or not isinstance(secret, str) or not secret:
-        raise WebhookSignatureError("missing signature header or secret", reason="format")
+    if not isinstance(signature_header, str):
+        raise WebhookSignatureError("missing signature header", reason="format")
     if tolerance <= 0:
         tolerance = DEFAULT_TOLERANCE
 
@@ -136,7 +146,8 @@ def verify_webhook(
     ``raw_body`` is the request body as received, ``signature_header`` the
     value of ``Purpleume-Signature`` and ``secret`` the endpoint's signing
     secret (``whsec_...``). Raises :class:`WebhookSignatureError` (``reason``:
-    ``format``, ``mismatch``, ``expired`` or ``payload``). Event types unknown
+    ``format``, ``mismatch``, ``expired`` or ``payload``); an empty
+    ``secret`` raises :class:`ValidationError`. Event types unknown
     to this SDK version are returned with ``data`` as ``UnknownEventData``.
     """
     verify_signature(raw_body, signature_header, secret, tolerance, now)
@@ -154,6 +165,7 @@ def verify_webhook_request(
     now: Optional[float] = None,
 ) -> Event:
     """Like :func:`verify_webhook`, taking the request's header mapping (any letter case)."""
+    _check_secret(secret)
     value: Optional[str] = None
     for name, v in headers.items():
         if isinstance(name, str) and name.lower() == "purpleume-signature":

@@ -24,7 +24,9 @@ def _seg(token: str, i: int) -> bytes:
 
 @pytest.mark.parametrize("v", VECTORS, ids=[v["name"] for v in VECTORS])
 def test_canonical_vectors_byte_for_byte(v: Dict[str, Any]) -> None:
-    assert purpleume.derive_verify_key(v["secret"]).hex() == v["verifyKeyHex"]
+    assert purpleume.derive_token_key_material(v["secret"]).hex() == v["keyMaterialHex"]
+    with pytest.deprecated_call():  # the old name gives the same bytes and warns
+        assert purpleume.derive_verify_key(v["secret"]).hex() == v["keyMaterialHex"]
     assert purpleume.derive_signing_seed(v["secret"]).hex() == v["ed25519SeedHex"]
     assert purpleume.derive_public_key(v["secret"]) == v["publicKey"]
     assert AccessToken(v["secret"]).public_key == v["publicKey"]
@@ -38,10 +40,6 @@ def test_canonical_vectors_byte_for_byte(v: Dict[str, Any]) -> None:
     pub = base64.urlsafe_b64decode(v["publicKey"] + "=")
     assert _ed25519.verify(pub, (h + "." + p).encode("ascii"), _seg(token, 2))
     assert not _ed25519.verify(pub, (h + "." + p + "x").encode("ascii"), _seg(token, 2))
-    # The legacy format, on request.
-    legacy = sign_claims(v["secret"], v["claims"], algorithm="HS256")
-    assert legacy == v["hs256Token"]
-    assert _seg(legacy, 0).decode("utf-8") == v["hs256HeaderJson"]
 
 
 @pytest.mark.parametrize("v", EXTRA, ids=[v["name"] for v in EXTRA])
@@ -49,23 +47,15 @@ def test_escaping_vectors_from_go_sdk(v: Dict[str, Any]) -> None:
     token = sign_claims(v["secret"], v["claims"])
     assert _seg(token, 1).decode("utf-8") == v["payloadJson"]
     assert token == v["token"]
-    assert sign_claims(v["secret"], v["claims"], algorithm="HS256") == v["hs256Token"]
 
 
-def test_algorithm_option() -> None:
+def test_signs_eddsa_only() -> None:
     at = AccessToken(SECRET)
-    assert at.algorithm == "EdDSA"
     opts = dict(room="standup", identity="user-42", region="sjc", now=1794700800, jti="j1")
     assert decode_token(at.mint(**opts)).header["alg"] == "EdDSA"  # type: ignore[arg-type]
-    legacy = AccessToken(SECRET, algorithm="HS256")
-    assert legacy.algorithm == "HS256"
-    assert decode_token(legacy.mint(**opts)).header["alg"] == "HS256"  # type: ignore[arg-type]
-    assert decode_token(create_token(SECRET, algorithm="HS256", **opts)).header["alg"] == "HS256"  # type: ignore[arg-type]
-    for bad in ("none", "RS256", "hs256", "eddsa", None):
-        with pytest.raises(ValidationError):
-            AccessToken(SECRET, algorithm=bad)  # type: ignore[arg-type]
-        with pytest.raises(ValidationError):
-            sign_claims(SECRET, VECTORS[0]["claims"], algorithm=bad)  # type: ignore[arg-type]
+    assert decode_token(create_token(SECRET, **opts)).header["alg"] == "EdDSA"  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        AccessToken(SECRET, algorithm="HS256")  # type: ignore[call-arg]
     assert "AAECAwQF" not in repr(at) and purpleume.derive_signing_seed(SECRET).hex() not in repr(at)
 
 
@@ -241,6 +231,8 @@ def test_input_validation(bad: Dict[str, Any]) -> None:
         "pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DY_abc",  # 25-character id
         "pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYU_abc",  # U is not Crockford base32
         "pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_abc def",
+        "pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPERSECRETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  # random part of 42 characters (the server's is 43)
+        "pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPERSECRETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  # random part of 44 characters
         "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSwXz0oG5uT1vE",
         None,
         b"pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_abc",
@@ -315,6 +307,32 @@ def test_moderation_mode() -> None:
     auto = create_token(SECRET, room="r", identity="i", region="sjc", moderation_mode="auto", now=1794700800, jti="j")
     assert decode_token(auto).claims["moderationMode"] == "auto"
     assert "moderationMode" not in decode_token(create_token(SECRET, room="r", identity="i", region="sjc")).claims
-    for bad in ("adaptive", "FIXED", "", 1):
+    for bad in ("adaptive", "FIXED", 1):
         with pytest.raises(purpleume.ValidationError):
             create_token(SECRET, room="r", identity="i", region="sjc", moderation_mode=bad)  # type: ignore[arg-type]
+
+
+def test_empty_max_resolution_and_moderation_mode_are_left_out() -> None:
+    # Like the server and the Go SDK (omitempty): "" means "not set".
+    token = create_token(SECRET, room="r", identity="i", region="sjc", max_resolution="", moderation_mode="")
+    claims = decode_token(token).claims
+    assert "maxResolution" not in claims and "moderationMode" not in claims
+    plain = create_token(SECRET, room="r", identity="i", region="sjc", now=1794700800, jti="j")
+    assert create_token(
+        SECRET, room="r", identity="i", region="sjc", now=1794700800, jti="j", max_resolution="", moderation_mode=""
+    ) == plain
+    v = VECTORS[0]
+    assert sign_claims(v["secret"], {**v["claims"], "maxResolution": "", "moderationMode": ""}) == v["token"]
+
+
+def test_new_vectors_2160p_and_grants_message() -> None:
+    uhd = next(x for x in VECTORS if x["name"] == "max-resolution-2160p")
+    assert create_token(
+        uhd["secret"], room="stage-4k", identity="user-42", region="sjc",
+        max_resolution="2160p", now=1794700800, jti=uhd["claims"]["jti"],
+    ) == uhd["token"]  # fmt: skip
+    chat = next(x for x in VECTORS if x["name"] == "grants-message")
+    assert create_token(
+        chat["secret"], room="standup", identity="viewer-chat", region="sjc",
+        grants=Grants(publish=False, message=True), now=1794700800, jti=chat["claims"]["jti"],
+    ) == chat["token"]  # fmt: skip

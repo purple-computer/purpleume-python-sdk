@@ -30,6 +30,7 @@ __all__ = [
     "Room",
     "Participant",
     "Track",
+    "TrackLayer",
     "UsageReport",
     "UsagePeriod",
     "UsageTotals",
@@ -405,14 +406,47 @@ class Room:
 
 
 @dataclass(frozen=True)
+class TrackLayer:
+    """One simulcast layer of a video track.
+
+    ``rid`` is ``q`` (quarter), ``h`` (half) or ``f`` (full resolution).
+    ``width`` / ``height`` are pixels when known (the publisher's encoder may
+    scale a layer down at any time). ``active``: the publisher is sending
+    this layer now.
+    """
+
+    rid: str
+    active: bool
+    width: Optional[int] = None
+    height: Optional[int] = None
+    raw: JSON = _raw()
+
+    @classmethod
+    def from_dict(cls, d: JSON) -> "TrackLayer":
+        return cls(
+            rid=_str(d, "rid"),
+            active=_bool(d, "active"),
+            width=_opt_int(d, "width"),
+            height=_opt_int(d, "height"),
+            raw=d,
+        )
+
+
+@dataclass(frozen=True)
 class Track:
-    """``kind``: ``audio`` / ``video``. ``moderation``: ``off``, ``clear``, ``flagged``, ``unavailable``."""
+    """``kind``: ``audio`` / ``video``. ``moderation``: ``off``, ``clear``, ``flagged``, ``unavailable``.
+
+    ``layers`` are the simulcast layers of a video track, lowest resolution
+    first; ``None`` for audio, for video sent as a single layer (screen
+    share, most WHIP encoders) and when the layers are not known.
+    """
 
     sid: str
     kind: str
     source: str
     muted: bool
     moderation: Optional[str] = None
+    layers: Optional[List[TrackLayer]] = None
     raw: JSON = _raw()
 
     @classmethod
@@ -423,6 +457,9 @@ class Track:
             source=_str(d, "source"),
             muted=_bool(d, "muted"),
             moderation=_opt_str(d, "moderation"),
+            layers=None
+            if d.get("layers") is None
+            else [TrackLayer.from_dict(as_object(x, "track layer")) for x in _list(d, "layers")],
             raw=d,
         )
 
@@ -491,12 +528,36 @@ class FreeTier:
     moderation_minutes_used: Optional[int] = None
     #: The period's usage at the published prices, US dollars with cents ("12.34").
     used_usd: Optional[str] = None
-    #: The free allowance of the period ("100.00").
+    #: The free allowance of the period: base_allowance_usd plus alpha_credit_usd ("300.00").
     allowance_usd: Optional[str] = None
-    #: On the Free plan and used up: new joins are refused until period_end or a card.
+    #: On the Free plan and used up (allowance and credits): new joins are refused until
+    #: period_end, a new credit or a paid plan.
     allowance_exceeded: bool = False
-    #: A payment card is on file (Pro plan): no allowance applies.
+    #: On a paid plan (Pro, Business or Enterprise): the allowance is not enforced (the
+    #: spending limit is, on Pro and Business). The member keeps its earlier name.
     pro: bool = False
+    #: The base free allowance of the period ("100.00").
+    base_allowance_usd: Optional[str] = None
+    #: The beta credit of the period ("200.00" for a period that starts during the beta, "0.00" after).
+    alpha_credit_usd: Optional[str] = None
+    #: What the account's valid credits (coupons, credits granted by purpleUMe) still hold now.
+    credits_available_usd: Optional[str] = None
+    #: What credits paid for in this period.
+    credits_used_usd: Optional[str] = None
+    #: Real-time estimate of the usage this period bills beyond the allowance, the plan credit and
+    #: credits (paid plans; "0.00" on the Free plan). Plan fees are not included; the invoice is the authority.
+    billable_usd: Optional[str] = None
+    #: The spending limit of a Pro or Business account for the period; None when no limit applies.
+    spending_limit_usd: Optional[str] = None
+    #: The Pro or Business account reached its spending limit: new joins are refused until the
+    #: next billing period or until the limit is raised.
+    spending_limit_reached: bool = False
+    #: ``free``, ``pro``, ``business`` or ``enterprise``; None when the server did not send it.
+    plan: Optional[str] = None
+    #: The usage the plan covers in this period ("200.00" on Business); None without a plan credit.
+    plan_credit_usd: Optional[str] = None
+    #: Real-time estimate of what the plan credit paid in this period; None without a plan credit.
+    plan_credit_used_usd: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -543,6 +604,16 @@ class UsageReport:
                 allowance_usd=_opt_str(free, "allowanceUsd"),
                 allowance_exceeded=free.get("allowanceExceeded") is True,
                 pro=free.get("pro") is True,
+                base_allowance_usd=_opt_str(free, "baseAllowanceUsd"),
+                alpha_credit_usd=_opt_str(free, "alphaCreditUsd"),
+                credits_available_usd=_opt_str(free, "creditsAvailableUsd"),
+                credits_used_usd=_opt_str(free, "creditsUsedUsd"),
+                billable_usd=_opt_str(free, "billableUsd"),
+                spending_limit_usd=_opt_str(free, "spendingLimitUsd"),
+                spending_limit_reached=free.get("spendingLimitReached") is True,
+                plan=_opt_str(free, "plan"),
+                plan_credit_usd=_opt_str(free, "planCreditUsd"),
+                plan_credit_used_usd=_opt_str(free, "planCreditUsedUsd"),
             ),
             raw=d,
         )
@@ -672,6 +743,9 @@ class ModerationSettings:
     #: Frames the first stage finds suspicious may go to the external moderation service of the second
     #: stage (default True; an older server does not send it).
     allow_external_processing: bool = True
+    #: Embeddings (feature vectors, never images) derived from the project's video may train the
+    #: first-stage classifier (default False; an older server does not send it).
+    allow_distillation: bool = False
     sources: Optional[List[str]] = None
     #: ``auto`` or ``fixed`` (an older server does not send it: ``auto``).
     mode: str = "auto"
@@ -687,6 +761,7 @@ class ModerationSettings:
             allow_token_override=_bool(d, "allowTokenOverride"),
             allow_remote_processing=_bool(d, "allowRemoteProcessing"),
             allow_external_processing=d.get("allowExternalProcessing") is not False,
+            allow_distillation=d.get("allowDistillation") is True,
             thresholds=_float_map(d, "thresholds"),
             sources=None if d.get("sources") is None else _str_list(d, "sources"),
             mode=mode if isinstance(mode, str) else "auto",

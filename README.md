@@ -1,27 +1,27 @@
-# purpleume (Python server SDK)
+# purpleume (Python SDK)
 
-> **HS256 tokens are no longer accepted (since 2026-12-05).** Do not use `algorithm="HS256"`; the default, EdDSA, works. The next release removes the option.
-
-Server-side helpers for [purpleUMe](https://purpleume.com), real-time video (SFU) with built-in
+The Python package for [purpleUMe](https://purpleume.com), real-time video (SFU) with built-in
 video moderation:
 
 - **Connection tokens**, signed locally with your API secret. No network call.
 - **REST API client**: rooms, participants, usage, webhooks, events, moderation.
 - **Webhook verification** and typed events.
+- **Taking part in rooms** from a Python program: AI voice agents, transcribers (`purpleume[rtc]`).
 
-This package runs on *your server*. It does not send or receive media (the Web, iOS and Android
-SDKs do), and the API secret (`pum_sk_...`) must never reach a browser or a mobile app.
+This package runs on *your server*. Users join with the Web, iOS and Android SDKs, and the API secret
+(`pum_sk_...`) must never reach a browser or a mobile app.
 
 ## Install
 
 ```
 pip install purpleume            # tokens, sync client, webhooks: no dependencies
 pip install "purpleume[async]"   # adds AsyncClient (uses httpx)
+pip install "purpleume[rtc]"     # adds purpleume.rtc (uses aiortc and PyAV)
 ```
 
-Python 3.9 or later. Fully typed (`py.typed`).
+Python 3.9 or later, 3.11 or later for `purpleume.rtc`. Fully typed (`py.typed`).
 
-Preview release (`0.1.0b0`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0b1`) during beta testing: the API can still change between preview versions.
 While only preview versions exist, `pip install purpleume` installs the latest one. The first
 published version already supports the region `global` (the default for locally signed tokens).
 
@@ -51,8 +51,17 @@ token = tokens.mint(
 - Omitted grants mean "allowed". `Grants(sources=[])` is different from leaving `sources` out: the
   empty list means no source may be published.
 - A viewer: `grants=Grants(publish=False)`.
-- `moderation=True/False` overrides the project's moderation default for this participant (only if
-  the project allows token overrides).
+- `moderation=True` turns moderation on for this participant even where the project's setting is
+  off; `moderation=False` turns it off only if the project allows token overrides.
+- `max_resolution` is the room's maximum resolution: `"audio"`, `"720p"` (the default when left
+  out), `"1080p"` (Business plan) or `"2160p"` (4K, Enterprise plan). The first participant fixes
+  the room's class; a value above the project's plan is refused when joining. `""` is the same as
+  leaving it out.
+- `moderation_mode` is the room's moderation mode: `"auto"` (one frame every 1-5 seconds) or
+  `"fixed"` (one frame every second, paid plans). Left out (or `""`) it keeps the project's
+  setting. It is honoured only if the project allows token overrides; the first participant fixes
+  the room's mode.
+- `Grants(message=True)` allows sending messages to the room (receiving needs no grant).
 - `create_token(api_secret, room=..., identity=...)` is the same as a one-liner.
 - `decode_token(token)` returns the header and claims for debugging. It verifies nothing.
 - Expiry only matters when joining: a participant who is already in the room is not disconnected
@@ -65,13 +74,21 @@ raised before anything is signed.
 there `region` may be left out and defaults to the project's default region.
 
 Tokens are EdDSA (Ed25519) JWTs. The signing key is not the API secret but an Ed25519 key derived
-from it: `verify_key = HMAC-SHA256(secret, "rtc-token-v1")`, then the 32-byte seed
-`HMAC-SHA256(verify_key, "rtc-token-ed25519-v1")`. purpleUMe's media servers hold only the public
-key (`tokens.public_key`, `derive_public_key`), which verifies tokens but cannot create them. The
+from it: `key_material = HMAC-SHA256(secret, "rtc-token-v1")` (`derive_token_key_material`), then the
+32-byte seed `HMAC-SHA256(key_material, "rtc-token-ed25519-v1")`. The key material signs tokens: keep it
+as secret as the API secret. `derive_verify_key` is its deprecated old name (it warns with a
+`DeprecationWarning`) and will be removed in a later version. purpleUMe's media servers hold only the
+public key (`tokens.public_key`, `derive_public_key`), which verifies tokens but cannot create them. The
 SDK has no dependencies: Ed25519 (RFC 8032) is implemented in pure Python in `purpleume._ed25519`
-and checked against the RFC's test vectors. `AccessToken(secret, algorithm="HS256")` signs the
-legacy HS256 format, which **the platform no longer accepts (since 2026-12-05): such tokens are
-refused when joining a room.** Use the default.
+and checked against the RFC's test vectors.
+
+**Rate-limit your token endpoint.** The pure-Python Ed25519 does not run in constant time: how long
+a signature takes depends on secret values. Someone who can call your token endpoint very many times
+and measure each answer closely could, in principle, learn about the signing key from the timings
+(this has not been demonstrated against this SDK). Put the endpoint that mints tokens behind your
+login and a per-user and per-IP rate limit, and do not mint a token for a request that is not
+authenticated. If an endpoint must answer anonymous callers, mint the tokens with the Go or Node SDK
+or `client.tokens.create(...)` (`POST /v1/tokens`) instead, which do not use this code.
 
 ## Mint a token for WHIP ingest (OBS, GStreamer, FFmpeg)
 
@@ -128,7 +145,7 @@ Every room-addressed call takes `region=`; without it the project's default regi
 | --- | --- |
 | `client.tokens` | `create` |
 | `client.regions` | `list` (each `Region` has `edges`, which users normally connect through, and `cores`, the sites where rooms live (`global`: Fremont, Amsterdam), a cover the client SDKs connect to only when no edge can be used) |
-| `client.rooms` | `list` (one page), `list_all` (iterator), `get`, `close` |
+| `client.rooms` | `list` (one page), `list_all` (iterator), `get`, `close`, `send_message(room, payload, topic=None, to=None)` |
 | `client.participants` | `list(room, cursor=, limit=)` (one page), `list_all(room)` (iterator), `remove(room, identity, ban=False)`, `mute(room, identity, muted=True, sources=None)` |
 | `client.usage` | `get(from_date=, to_date=, granularity=, region=)` (`free_tier` is per billing period: `period_start` / `period_end`) |
 | `client.webhooks` | `list`, `create`, `get`, `update`, `delete`, `rotate_secret`, `test`, `list_deliveries` (one page), `list_all_deliveries` (iterator), `resend_delivery` |
@@ -173,8 +190,8 @@ Every error is a `purpleume.PurpleumeError` with `code` (stable, machine-readabl
 | `ConflictError` | 409, and every `webhook_disabled` (test send or resend to a disabled endpoint) |
 | `RateLimitError` | 429 after the retries were used up |
 | `ServerError` | 5xx after the retries were used up |
-| `APIError` | Base of the seven above; also any other status, or a body that is not what the API documents (`code="invalid_response"`) |
-| `APIConnectionError` | No response: DNS, TCP, TLS, timeout (`code="network_error"`) |
+| `APIError` | Base of the seven above; also any other status, or a body that is not what the API documents or is larger than 16 MiB (`code="invalid_response"`) |
+| `APIConnectionError` | No response: DNS, TCP, TLS, proxy, timeout (`code="network_error"`). The message names the kind (for example `DNS lookup failed`, `TLS certificate verification failed`); the original exception is `__cause__` |
 | `WebhookSignatureError` | Webhook verification failed (`reason`) |
 
 `purpleume.ErrorCode` holds the documented REST codes as `str` constants (`ErrorCode.NOT_FOUND`,
@@ -198,7 +215,8 @@ except PurpleumeError as e:
 A failed call is retried up to `max_retries` times (default 2, so at most 3 attempts):
 
 - **429** is retried for every call. The client waits as long as `Retry-After` says; if that is more
-  than 60 seconds it raises `RateLimitError` at once instead of blocking.
+  than 60 seconds it raises `RateLimitError` at once instead of blocking. Without `Retry-After`, or
+  with `0`, it waits as for a 5xx (below).
 - **5xx, network errors and timeouts** are retried only for calls that are safe to repeat: every
   `GET`, `DELETE` and `PATCH`, plus `tokens.create` and `participants.mute`. They wait
   0.5 s, 1 s, 2 s, ... (capped at 8 s) with random jitter.
@@ -206,8 +224,12 @@ A failed call is retried up to `max_retries` times (default 2, so at most 3 atte
   or a network error, because the first attempt may have been applied. If one of them fails that
   way, check the state (`webhooks.list()`) before repeating it.
 
-`Client(..., max_retries=0)` turns retries off. `timeout` applies to each attempt. Redirects are
-not followed. The API secret is never logged and does not appear in `repr(client)` or in exception
+`Client(..., max_retries=0)` turns retries off (at most 10). `timeout` applies to each socket
+operation of an attempt (connecting, each read), not to the attempt as a whole; to limit a call end
+to end, run it with your own deadline (`asyncio.wait_for` for `AsyncClient`). A response body larger
+than 16 MiB is not read.
+Redirects are not followed. `base_url` must be `https://`; plain `http://` is accepted for loopback
+hosts only, unless `allow_insecure_http=True`. The API secret is never logged and does not appear in `repr(client)` or in exception
 messages.
 
 ## Webhooks
@@ -306,6 +328,173 @@ def purpleume_webhook(request):
 
 (With Django REST Framework, read `request.body` before `request.data`.)
 
+## Take part in rooms (AI agents)
+
+`purpleume.rtc` lets an asyncio program join a room like any participant: voice agents, transcribers,
+bridges to other systems. It gives you the sound of every participant as 16-bit PCM, plays PCM into
+the room, receives video and exchanges messages.
+
+```
+pip install "purpleume[rtc]"
+```
+
+This part needs Python 3.11 or later and runs on Linux, macOS and Windows. It uses
+[aiortc](https://github.com/aiortc/aiortc) and [PyAV](https://github.com/PyAV-Org/PyAV); the rest of
+the package still has no dependencies.
+
+> **PyAV and x264 / x265.** The PyAV packages on PyPI contain the libraries x264 and x265, which are
+> licensed under the GPL (version 2 or later). `pip install "purpleume[rtc]"` installs them from
+> PyPI. If you distribute a product that includes them, such as an app, a device or a container
+> image, check the license terms that apply to it.
+
+### Join
+
+```python
+import asyncio, os
+from purpleume import AccessToken, rtc
+
+tokens = AccessToken(os.environ["PURPLEUME_API_SECRET"])
+
+async def mint() -> str:
+    return tokens.mint(room="standup", identity="agent")
+
+async def listen(track: rtc.RemoteAudioTrack) -> None:
+    async for chunk in track.stream(sample_rate=16000):
+        recognizer.feed(chunk.data)          # 16-bit mono PCM, 20 ms
+
+async def main() -> None:
+    tasks = set()
+
+    def on_event(room: rtc.Room, event: rtc.Event) -> None:
+        if isinstance(event, rtc.TrackSubscribed) and isinstance(event.track, rtc.RemoteAudioTrack):
+            tasks.add(asyncio.create_task(listen(event.track)))   # ends with the track
+
+    room = await rtc.connect(await mint(), subscribe="audio", on_event=on_event, get_token=mint)
+    async with room:
+        await room.wait_closed()
+
+asyncio.run(main())
+```
+
+- `on_event` is called for everything that happens, one event at a time and in order. Participants
+  and tracks that were there first are reported like new ones, so this one function is enough. It may
+  be a coroutine function; later events wait for it, so start a task for work that takes long.
+- `subscribe` is `"all"` (the default), `"audio"` or `"none"`; with `"none"` ask for what you want
+  with `await room.subscribe(publication)`.
+- `get_token` is called when the room has to connect again and the token has expired. Set it for
+  programs that stay longer than one token is valid.
+- The program is an ordinary participant: it is listed, counts towards the limits of the room, is
+  billed like any participant, and can be removed with the REST API. Restrict what it can do with the
+  grants of its token (a transcriber needs no `publish`).
+- A room belongs to the event loop it was connected on. One process carries about 15 rooms with a
+  speaking agent each, depending on the machine and on what else runs on the loop. Run speech models
+  in other threads or processes: 20 ms of sound are due every 20 ms.
+
+### Speak
+
+```python
+audio = rtc.AudioSource(sample_rate=24000)   # the rate of your text-to-speech
+await room.publish(audio)
+
+await audio.push(pcm)      # any length, as fast as it is synthesised
+await audio.drain()        # wait until it has been played
+audio.clear()              # somebody talks over the agent: drop the rest
+```
+
+The source sends at the speed the sound is played, and silence in between. `push` waits while more
+than ten seconds are queued (`buffer=`). When you call `clear()`, cancel the task that pushes first;
+the sound stops after about 30 ms plus the delay of the listener's network.
+
+`room.set_muted(audio, True)` mutes it, `room.unpublish(audio)` ends the track.
+
+### Listen
+
+`track.stream(sample_rate)` gives the sound of one participant at any rate from 8000 to 48000. The
+timeline has no holes: where packets were lost or nothing was sent for up to two seconds, a chunk of
+silence takes their place (`chunk.lost` for lost ones). It arrives with the sound that follows: while
+somebody is muted, nothing arrives, so end an utterance by the clock too. While there is no stream nothing is decoded.
+A reader that falls behind by more than ten seconds loses the oldest sound (`stream.dropped`).
+
+### Messages
+
+```python
+def on_message(room: rtc.Room, message: rtc.Message) -> None:
+    print(message.sender, message.topic, message.payload)
+
+room = await rtc.connect(token, messages=True, on_message=on_message)
+...
+await room.send_message('{"text":"Hello"}', topic="chat")           # or to=["user-42"]
+```
+
+A payload is text of at most 4096 bytes. Messages are not stored: whoever is not connected at that
+moment does not get them. Sending works once `room.messages_state` is `"open"`
+(`MessagesStateChanged`).
+
+Two topics have a fixed form, so that apps and agents understand each other. Both payloads are JSON
+objects; readers ignore members they do not know.
+
+| Topic | Payload | Helper |
+| --- | --- | --- |
+| `transcript` | `{"segment": "12", "text": "Hello", "final": true, "speaker": "user-42", "language": "en"}` | `rtc.send_transcript(room, text, segment=, final=, speaker=, language=)` |
+| `agent.state` | `{"state": "listening"}`, `"thinking"` or `"speaking"` | `rtc.send_agent_state(room, state)` |
+
+`segment` names an utterance of the sender: text with the same `segment` replaces what was sent
+before, until `final` is true. `speaker` is the identity of who spoke, and the sender when it is
+missing. `language` is a BCP 47 tag and optional.
+
+### Video
+
+Video is received, not published.
+
+```python
+async for frame in track.stream():          # track is an rtc.RemoteVideoTrack
+    if not track.publication.concealed:
+        show(frame.to_rgb(), frame.width, frame.height)
+```
+
+**A program that shows, records or forwards video must check `publication.concealed` for every frame
+and leave the picture out while it is true.** With the moderation action `blur` the media keeps
+arriving, because viewers blur it on their screens; a recording has no such screen. The events
+`ModerationChanged`, `TrackModerationChanged` and `ModerationStatusChanged` tell why.
+
+### Interruptions
+
+A lost connection comes back by itself (`Reconnecting`, `Reconnected`), and what you have published
+keeps working. If the server had to start a new session (`Reconnected.resumed` is false), subscribed
+tracks end and `TrackSubscribed` comes again with new ones. That also happens when the media path
+dies, which is noticed after about six seconds, and once a day while media goes through a TURN
+server. `Disconnected` is always the last event; its `reason` and `error` say why the room ended.
+`reconnect=` changes how often and how soon it is tried, `reconnect=None` turns it off.
+
+Errors are `rtc.RTCError`, a `PurpleumeError` with `code`: `invalid_token`, `invalid_request`,
+`unauthorized`, `forbidden`, `account_suspended`, `limit_exceeded` (see `limit`), `rate_limited` (see
+`retry_after`), `region_at_capacity`, `not_connected`, `not_found`, `connection_failed`, `timeout`,
+`internal`.
+
+When the server removed the participant, `Disconnected.error.reason` says why: `kicked`, `banned` or
+`moderation`, `room_closed`, `replaced`, `account_suspended`, or `free_allowance_exhausted` (a Free
+account without a payment card has used up its allowance).
+
+The room stays connected when the server refuses something for a limit; `on_event` gets
+`LimitExceeded` with the server's name for the limit (`publish_tracks`, `subscribe_tracks`, and
+`video_resolution` or `video_bitrate` when a published video is larger or faster than the room's class
+allows). `RateLimited` means a request was dropped because the program sent too many.
+
+### Network
+
+The program opens outgoing connections only: HTTPS to `*.purpleume.com`, and UDP for the media. Where
+UDP is blocked, media goes through TURN; `relay_only=True` forces that.
+
+The logger `purpleume.rtc` never writes tokens, message payloads or TURN credentials. aiortc and
+aioice log every packet at `DEBUG`, so their loggers stay at `WARNING` unless you set their level
+yourself.
+
+### Examples
+
+[`examples/echo.py`](examples/echo.py) says back what it hears,
+[`examples/transcribe.py`](examples/transcribe.py) cuts speech into utterances and sends transcripts;
+add your speech recognition to it.
+
 ## Example without a framework
 
 [`examples/server.py`](examples/server.py) is a token endpoint plus a webhook receiver on the
@@ -321,6 +510,9 @@ python -m venv .venv
 .venv/Scripts/python -m build
 ```
 
+The tests of `purpleume.rtc` run when its extra is installed (`-e ".[rtc,dev]"`) and are skipped
+otherwise.
+
 `tests/data/` holds copies of the canonical test vectors of the main repository
 (`internal/token/testdata/vectors.json`, `internal/webhook/testdata/signature_vectors.json`).
 `tests/test_vectors_in_sync.py` fails when a copy differs from the original.
@@ -329,3 +521,4 @@ python -m venv .venv
 
 Apache License 2.0 (`Apache-2.0`). Copyright 2026 Purple Computer, Inc. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 Copyright 2026 Purple Computer, Inc.
+The packages that the extras install have licenses of their own.

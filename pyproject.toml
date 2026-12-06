@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 [project]
 name = "purpleume"
 dynamic = ["version"]
-description = "Server SDK for purpleUMe: connection tokens, REST API client, webhook verification."
+description = "purpleUMe for Python: connection tokens, REST API client, webhook verification, and taking part in rooms (AI agents)."
 readme = "README.md"
 requires-python = ">=3.9"
 # PEP 639 (hatchling >= 1.27): an SPDX expression plus the files to ship in
@@ -16,7 +16,7 @@ requires-python = ">=3.9"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Purple Computer, Inc.", email = "support@purpleume.com" }]
-keywords = ["purpleume", "webrtc", "sfu", "video", "jwt", "webhook"]
+keywords = ["purpleume", "webrtc", "sfu", "video", "jwt", "webhook", "agent", "voice"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -36,16 +36,28 @@ dependencies = []
 
 [project.optional-dependencies]
 async = ["httpx>=0.24,<1"]
+# purpleume.rtc, for Python 3.11 and later (which aiortc needs). It reaches into
+# private parts of aiortc and aioice: the ranges have to match SUPPORTED in
+# src/purpleume/rtc/_aiortc.py. The lowest av and websockets are tested ones.
+rtc = [
+    "aiortc>=1.17.2,<1.18",
+    "aioice>=0.15.1,<0.16",
+    "av>=15.1,<20",
+    "websockets>=14,<18",
+    "httpx>=0.24,<1",
+]
 dev = [
     "pytest==9.2.0",
     "mypy==2.4.1",
     "build==1.6.1",
     "httpx==0.28.1",
+    "websockets==17.4",
 ]
 
 [project.urls]
 Homepage = "https://purpleume.com"
 Documentation = "https://purpleume.com/docs"
+Source = "https://github.com/purple-computer/purpleume-python-sdk"
 
 [tool.hatch.version]
 path = "src/purpleume/_version.py"
@@ -65,3 +77,10 @@ strict = true
 # mypy 2.x cannot target 3.9 any more; 3.10 is the oldest it checks against.
 python_version = "3.10"
 files = ["src/purpleume", "tests", "examples"]
+
+# Not part of the dev dependencies (the extra "rtc" is larger than all of them
+# together), and only used behind our own types.
+[[tool.mypy.overrides]]
+module = ["av", "av.*", "aiortc", "aiortc.*", "aioice", "aioice.*", "psutil"]
+ignore_missing_imports = true
+follow_imports = "skip"

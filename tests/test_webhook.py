@@ -15,6 +15,7 @@ from purpleume import (
     RoomEventData,
     TrackEventData,
     UnknownEventData,
+    ValidationError,
     WebhookSignatureError,
     WebhookTestData,
     parse_event,
@@ -159,10 +160,24 @@ def test_body_must_be_bytes_and_inputs_must_be_present() -> None:
         verify_webhook("{}", header, SECRET, now=1000)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         verify_webhook({"id": "x"}, header, SECRET, now=1000)  # type: ignore[arg-type]
-    for h, s in ((None, SECRET), (header, ""), (header, None)):
-        with pytest.raises(WebhookSignatureError) as e:
-            verify_webhook(b"{}", h, s, now=1000)  # type: ignore[arg-type]
-        assert e.value.reason == "format"
+    with pytest.raises(WebhookSignatureError) as e:
+        verify_webhook(b"{}", None, SECRET, now=1000)  # type: ignore[arg-type]
+    assert e.value.reason == "format"
+
+
+@pytest.mark.parametrize("secret", ["", None])
+def test_empty_secret_is_a_configuration_error(secret: Any) -> None:
+    # Like Go (ErrWebhookSecret) and Node (ValidationError): not a 400-style
+    # signature failure that would hide a missing environment variable.
+    header = sign_webhook(b"{}", SECRET, 1000)
+    with pytest.raises(ValidationError):
+        verify_webhook(b"{}", header, secret, now=1000)
+    with pytest.raises(ValidationError):
+        verify_signature(b"{}", header, secret, now=1000)
+    with pytest.raises(ValidationError):
+        verify_webhook_request(b"{}", {}, secret, now=1000)
+    with pytest.raises(ValidationError):
+        verify_webhook(b"{}", None, secret, now=1000)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("body", [b"", b"not json", b"[]", b'"x"', b"\xff\xfe", b'{"type":"room.started"}'])

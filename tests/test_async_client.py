@@ -10,6 +10,7 @@ httpx = pytest.importorskip("httpx")
 
 from purpleume import (  # noqa: E402
     APIConnectionError,
+    APIError,
     AsyncClient,
     NotFoundError,
     RateLimitError,
@@ -40,12 +41,14 @@ def test_request_shape_matches_the_sync_client(stub: Stub, sleep: FakeSleep) -> 
     stub.reply(200, ROOM)
     stub.reply(204)
     stub.reply(204)
+    stub.reply(204)
     stub.reply(200, {"data": []})
 
     async def body(c: AsyncClient) -> str:
         room = await c.rooms.get("town.hall:2026-11_a", region="ams1")
         await c.participants.remove("standup", "user-42", ban=True)
         await c.participants.mute("standup", "user-42", muted=False, sources=["camera"])
+        await c.rooms.send_message("standup", "x", topic="chat", to=["user-42"])
         await c.regions.list()
         return room.sid
 
@@ -54,13 +57,15 @@ def test_request_shape_matches_the_sync_client(stub: Stub, sleep: FakeSleep) -> 
         ("GET", "/v1/rooms/town.hall%3A2026-11_a?region=ams1"),
         ("DELETE", "/v1/rooms/standup/participants/user-42?ban=true"),
         ("POST", "/v1/rooms/standup/participants/user-42/mute"),
+        ("POST", "/v1/rooms/standup/messages"),
         ("GET", "/v1/regions"),
     ]
     assert stub.requests[0].headers["authorization"] == "Bearer " + SECRET
     assert stub.requests[0].headers["user-agent"].startswith("purpleume-python/")
     assert stub.requests[2].json() == {"muted": False, "sources": ["camera"]}
     assert stub.requests[2].headers["content-type"] == "application/json"
-    assert "authorization" not in stub.requests[3].headers
+    assert stub.requests[3].json() == {"payload": "x", "topic": "chat", "to": ["user-42"]}
+    assert "authorization" not in stub.requests[4].headers
 
 
 def test_every_group_is_callable(stub: Stub, sleep: FakeSleep) -> None:
@@ -175,6 +180,22 @@ def test_errors_and_network_failures(stub: Stub, sleep: FakeSleep) -> None:
         run(closed_port_url(), sleep, lambda c: c.rooms.get("standup"), timeout=2)
     assert e2.value.code == "network_error" and SECRET not in str(e2.value)
     assert sleep.calls == [0.5, 1.0]
+
+
+def test_connection_error_keeps_the_cause(sleep: FakeSleep) -> None:
+    with pytest.raises(APIConnectionError) as e:
+        run(closed_port_url(), sleep, lambda c: c.rooms.get("standup"), timeout=2, max_retries=0)
+    assert e.value.__cause__ is not None
+    assert "request failed without a response: " in str(e.value) and "127.0.0.1" not in str(e.value)
+
+
+def test_a_response_larger_than_16_mib_is_not_read_or_retried(stub: Stub, sleep: FakeSleep) -> None:
+    stub.reply(503, b"x" * ((16 << 20) + 1), {"X-Request-Id": "req_big"})
+    stub.reply(200, ROOM)  # would be served if a retry happened
+    with pytest.raises(APIError) as e:
+        run(stub.url, sleep, lambda c: c.rooms.get("standup"))
+    assert (e.value.code, e.value.status, e.value.request_id) == ("invalid_response", 503, "req_big")
+    assert len(stub.requests) == 1 and sleep.calls == []
 
 
 def test_redirects_are_not_followed(stub: Stub, sleep: FakeSleep) -> None:

@@ -68,7 +68,7 @@ def test_headers_auth_and_user_agent(stub: Stub, client: Client) -> None:
     assert r.headers["user-agent"] == "purpleume-python/" + purpleume.__version__
     assert r.headers["accept"] == "application/json"
     assert "content-type" not in r.headers
-    assert purpleume.__version__ == "0.1.0b0"
+    assert purpleume.__version__ == "0.1.0b1"
 
 
 def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client) -> None:
@@ -149,6 +149,10 @@ def test_tokens_create(stub: Stub, client: Client) -> None:
     client.tokens.create(room="r", identity="i", max_resolution="1080p", moderation_mode="fixed")
     assert stub.requests[2].json() == {"room": "r", "identity": "i", "maxResolution": "1080p", "moderationMode": "fixed"}
 
+    stub.reply(201, {"token": "t", "expiresAt": "2026-11-15T11:00:00Z", "region": "sjc", "rtcUrl": "wss://x"})
+    client.tokens.create(room="r", identity="i", max_resolution="", moderation_mode="")
+    assert stub.requests[3].json() == {"room": "r", "identity": "i"}  # "" = not set, as in the Go SDK
+
 
 def test_rooms_get_and_close_paths_and_query(stub: Stub, client: Client) -> None:
     stub.reply(200, ROOM)
@@ -172,7 +176,16 @@ def test_participants(stub: Stub, client: Client) -> None:
                 {
                     "sid": "pa_1", "identity": "user-42", "name": "Aiko", "joinedAt": "2026-11-15T10:00:00.5Z",
                     "connection": "relay",
-                    "tracks": [{"sid": "tr_1", "kind": "video", "source": "camera", "muted": False, "moderation": "clear"}],
+                    "tracks": [
+                        {
+                            "sid": "tr_1", "kind": "video", "source": "camera", "muted": False, "moderation": "clear",
+                            "layers": [
+                                {"rid": "q", "width": 320, "height": 180, "active": True},
+                                {"rid": "f", "active": False},
+                            ],
+                        },
+                        {"sid": "tr_2", "kind": "audio", "source": "microphone", "muted": False},
+                    ],
                 },  # fmt: skip
                 {"sid": "pa_2", "identity": "v", "joinedAt": "2026-11-15T10:00:01Z", "tracks": []},
             ],
@@ -184,6 +197,10 @@ def test_participants(stub: Stub, client: Client) -> None:
     a, b = page.data
     assert (a.identity, a.name, a.connection, a.joined_at.microsecond) == ("user-42", "Aiko", "relay", 500000)
     assert (a.tracks[0].source, a.tracks[0].muted, a.tracks[0].moderation) == ("camera", False, "clear")
+    q, f = a.tracks[0].layers or []
+    assert (q.rid, q.width, q.height, q.active) == ("q", 320, 180, True)
+    assert (f.rid, f.width, f.height, f.active) == ("f", None, None, False)
+    assert a.tracks[1].layers is None
     assert (b.name, b.metadata, b.connection, b.tracks) == (None, None, None, [])
 
     stub.reply(204)
@@ -207,6 +224,23 @@ def test_participants(stub: Stub, client: Client) -> None:
     assert stub.requests[4].json() == {"muted": False, "sources": ["microphone", "screen"]}
 
 
+def test_send_message(stub: Stub, client: Client) -> None:
+    stub.reply(204)
+    client.rooms.send_message("standup", "日本", topic="agent.state", to=["user-42"], region="sjc")
+    stub.reply(204)
+    client.rooms.send_message("standup", "x")
+    assert [(r.method, r.target) for r in stub.requests] == [
+        ("POST", "/v1/rooms/standup/messages?region=sjc"),
+        ("POST", "/v1/rooms/standup/messages"),
+    ]
+    assert stub.requests[0].json() == {"payload": "日本", "topic": "agent.state", "to": ["user-42"]}
+    assert stub.requests[1].json() == {"payload": "x"}
+    for bad in (dict(payload=""), dict(payload=1), dict(payload="x", to="user-42"), dict(payload="x", topic=1)):
+        with pytest.raises(ValidationError):
+            client.rooms.send_message("standup", **bad)
+    assert len(stub.requests) == 2
+
+
 def test_usage(stub: Stub, client: Client) -> None:
     report = {
         "from": "2026-11-01", "to": "2026-11-15", "granularity": "day",
@@ -226,6 +260,21 @@ def test_usage(stub: Stub, client: Client) -> None:
     utc = dt.timezone.utc
     assert u.free_tier.period_start == dt.datetime(2026, 10, 31, 9, 30, tzinfo=utc)
     assert u.free_tier.period_end == dt.datetime(2026, 11, 30, 9, 30, tzinfo=utc)
+    assert (u.free_tier.plan, u.free_tier.billable_usd, u.free_tier.spending_limit_reached) == (None, None, False)
+    stub.reply(200, {**report, "freeTier": {
+        "participantMinutesUsed": 1, "moderationMinutesUsed": 0, "usedUsd": "350.00", "allowanceUsd": "300.00",
+        "baseAllowanceUsd": "100.00", "alphaCreditUsd": "200.00", "creditsAvailableUsd": "50.00",
+        "creditsUsedUsd": "0.00", "billableUsd": "0.00", "spendingLimitUsd": "500.00",
+        "spendingLimitReached": True, "allowanceExceeded": False, "pro": True, "plan": "business",
+        "planCreditUsd": "200.00", "planCreditUsedUsd": "50.00",
+    }})  # fmt: skip
+    paid = client.usage.get(from_date="2026-11-01", to_date="2026-11-15").free_tier
+    assert paid is not None
+    assert (paid.base_allowance_usd, paid.alpha_credit_usd, paid.credits_available_usd, paid.credits_used_usd) == (
+        "100.00", "200.00", "50.00", "0.00",
+    )  # fmt: skip
+    assert (paid.billable_usd, paid.spending_limit_usd, paid.spending_limit_reached) == ("0.00", "500.00", True)
+    assert (paid.pro, paid.plan, paid.plan_credit_usd, paid.plan_credit_used_usd) == (True, "business", "200.00", "50.00")
     stub.reply(200, {**report, "freeTier": {"participantMinutesUsed": 1}})
     free = client.usage.get(from_date="2026-11-01", to_date="2026-11-15").free_tier
     assert free is not None and free.period_start is None and free.period_end is None
@@ -233,6 +282,7 @@ def test_usage(stub: Stub, client: Client) -> None:
     assert client.usage.get(from_date="2026-11-01", to_date=dt.datetime(2026, 11, 15, 23, 0)).free_tier is None
     assert [r.target for r in stub.requests] == [
         "/v1/usage?from=2026-11-01&to=2026-11-15&granularity=day&region=sjc",
+        "/v1/usage?from=2026-11-01&to=2026-11-15",
         "/v1/usage?from=2026-11-01&to=2026-11-15",
         "/v1/usage?from=2026-11-01&to=2026-11-15",
     ]
@@ -299,12 +349,14 @@ def test_moderation_settings(stub: Stub, client: Client) -> None:
     assert s.thresholds == {"sexual": 0.9, "violence": 1.0}
     assert (s.allow_token_override, s.allow_remote_processing) == (False, False)
     assert s.mode == "auto"  # absent from an older server
-    stub.reply(200, {**SETTINGS, "failMode": "closed", "mode": "fixed"})
+    assert s.allow_distillation is False  # absent from an older server
+    stub.reply(200, {**SETTINGS, "failMode": "closed", "mode": "fixed", "allowDistillation": True})
     s = client.moderation.update_settings(
         enabled=False, actions={"violence": "disconnect"}, thresholds={"violence": 0.75}, sources=["screen"],
         fail_mode="closed", allow_token_override=True, allow_remote_processing=True, mode="fixed",
+        allow_distillation=True,
     )  # fmt: skip
-    assert s.fail_mode == "closed" and s.mode == "fixed"
+    assert s.fail_mode == "closed" and s.mode == "fixed" and s.allow_distillation is True
     assert [(r.method, r.target) for r in stub.requests] == [
         ("GET", "/v1/moderation/settings"),
         ("PATCH", "/v1/moderation/settings"),
@@ -312,7 +364,7 @@ def test_moderation_settings(stub: Stub, client: Client) -> None:
     assert stub.requests[1].json() == {
         "enabled": False, "actions": {"violence": "disconnect"}, "thresholds": {"violence": 0.75},
         "sources": ["screen"], "failMode": "closed", "allowTokenOverride": True, "allowRemoteProcessing": True,
-        "mode": "fixed",
+        "mode": "fixed", "allowDistillation": True,
     }  # fmt: skip
 
 
@@ -430,11 +482,11 @@ def test_429_waits_as_retry_after_says_then_succeeds(stub: Stub, client: Client,
 
 
 def test_429_is_retried_even_for_calls_that_are_not_retry_safe(stub: Stub, client: Client, sleep: FakeSleep) -> None:
-    stub.error(429, "rate_limited", headers={"Retry-After": "0"})
+    stub.error(429, "rate_limited", headers={"Retry-After": "0"})  # 0: the backoff, not an instant retry
     stub.error(429, "rate_limited", retryAfter=3)  # no header: the body value is used
     stub.reply(201, {**ENDPOINT, "secret": "whsec_x"})
     assert client.webhooks.create(url="https://example.com/hook").secret == "whsec_x"
-    assert sleep.calls == [0.0, 3.0]
+    assert sleep.calls == [0.5, 3.0]
     assert [r.json() for r in stub.requests] == [{"url": "https://example.com/hook"}] * 3
 
 
@@ -474,6 +526,18 @@ def test_retry_after_as_http_date_uses_the_injected_clock(stub: Stub, sleep: Fak
     stub.reply(200, ROOM)
     c.rooms.get("standup")
     assert sleep.calls == [20.0]
+
+
+def test_429_with_retry_after_zero_or_past_backs_off(stub: Stub, sleep: FakeSleep) -> None:
+    # As Go and Node: a wait of 0 would retry at once, in a tight loop against a busy server.
+    now = dt.datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC).timestamp()
+    c = Client(SECRET, base_url=stub.url, sleep=sleep, clock=lambda: now, rand=lambda: 1.0, max_retries=3)
+    stub.error(429, "rate_limited", headers={"Retry-After": "0"})
+    stub.error(429, "rate_limited", headers={"Retry-After": "Sun, 15 Nov 2026 09:59:00 GMT"})
+    stub.error(429, "rate_limited", retryAfter=0)
+    stub.reply(200, ROOM)
+    c.rooms.get("standup")
+    assert sleep.calls == [0.5, 1.0, 2.0]
 
 
 def test_5xx_is_retried_with_capped_exponential_backoff(stub: Stub, sleep: FakeSleep) -> None:
@@ -517,6 +581,7 @@ RETRY_SAFE: List[Callable[[Client], Any]] = [
     lambda c: c.webhooks.delete("wh_1"),
 ]
 NOT_RETRY_SAFE: List[Callable[[Client], Any]] = [
+    lambda c: c.rooms.send_message("standup", "x"),
     lambda c: c.webhooks.create(url="https://example.com/hook"),
     lambda c: c.webhooks.rotate_secret("wh_1"),
     lambda c: c.webhooks.test("wh_1"),
@@ -572,6 +637,62 @@ def test_network_error_retry_policy(sleep: FakeSleep) -> None:
     with pytest.raises(APIConnectionError):
         c.webhooks.create(url="https://example.com/hook")
     assert sleep.calls == []  # unsafe POST: not retried
+
+
+def test_connection_error_keeps_the_cause_and_names_the_kind(sleep: FakeSleep) -> None:
+    c = Client(SECRET, base_url=closed_port_url(), sleep=sleep, max_retries=0, timeout=2)
+    with pytest.raises(APIConnectionError) as e:
+        c.rooms.get("standup")
+    # Refused at once on Linux; Windows retries the SYN until the timeout.
+    assert "connection refused" in str(e.value) or "timed out" in str(e.value)
+    assert e.value.__cause__ is not None
+    assert SECRET not in str(e.value) and "127.0.0.1" not in str(e.value)
+
+
+def test_failure_kind() -> None:
+    import socket
+    import ssl
+    import urllib.error
+
+    from purpleume._core import failure_kind
+
+    assert failure_kind(urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))) == "DNS lookup failed"
+    assert failure_kind(urllib.error.URLError(ssl.SSLCertVerificationError(1, "bad cert"))) == "TLS certificate verification failed"
+    assert failure_kind(urllib.error.URLError(ssl.SSLError(1, "handshake"))) == "TLS error"
+    assert failure_kind(socket.timeout("timed out")) == "timed out"
+    assert failure_kind(urllib.error.URLError(ConnectionRefusedError(111, "refused"))) == "connection refused"
+    assert failure_kind(ConnectionResetError(104, "reset")) == "connection reset"
+
+    class ProxyError(Exception):
+        pass
+
+    try:
+        try:
+            raise OSError("tunnel failed")
+        except OSError as inner:
+            raise ProxyError("proxy said 407") from inner
+    except ProxyError as outer:
+        assert failure_kind(outer) == "proxy error"
+    assert failure_kind(OSError("something else")) == "network error"
+
+
+def test_a_response_larger_than_16_mib_is_not_read_or_retried(stub: Stub, sleep: FakeSleep) -> None:
+    c = Client(SECRET, base_url=stub.url, sleep=sleep)
+    stub.reply(503, b"x" * ((16 << 20) + 1), {"X-Request-Id": "req_big"})
+    stub.reply(200, ROOM)  # would be served if a retry happened
+    with pytest.raises(APIError) as e:
+        c.rooms.get("standup")
+    assert (e.value.code, e.value.status, e.value.request_id) == ("invalid_response", 503, "req_big")
+    assert len(stub.requests) == 1 and sleep.calls == []
+    # Exactly the limit is still read.
+    import io
+
+    from purpleume.client import _read_capped
+
+    whole = _read_capped(200, {"X-Request-Id": "r"}, io.BytesIO(b" " * (16 << 20)))
+    assert not whole.too_large and len(whole.body) == 16 << 20 and whole.headers == {"x-request-id": "r"}
+    over = _read_capped(200, {}, io.BytesIO(b" " * ((16 << 20) + 1)))
+    assert over.too_large and over.body == b""
 
 
 def test_timeout_is_a_connection_error(sleep: FakeSleep) -> None:
@@ -739,11 +860,24 @@ def test_arguments_are_validated_before_anything_is_sent(stub: Stub, client: Cli
         {"timeout": "30"},
         {"max_retries": -1},
         {"max_retries": 1.5},
+        {"max_retries": 11},
+        {"base_url": "http://api.purpleume.com"},
+        {"base_url": "http://10.0.0.1:8080"},
+        {"base_url": "https://user:pw@api.purpleume.com"},
     ],
 )
 def test_constructor_validation(kwargs: Dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         Client(SECRET, **kwargs)
+
+
+def test_constructor_http_only_for_loopback_unless_allowed() -> None:
+    # Same rule as the Go (WithInsecureHTTP) and Node (allowInsecureHttp) SDKs.
+    for url in ("http://localhost:8080", "http://127.0.0.1", "http://127.1.2.3:9", "http://[::1]:8080"):
+        assert Client(SECRET, base_url=url).base_url == url
+    c = Client(SECRET, base_url="http://api.internal:8080/", allow_insecure_http=True)
+    assert c.base_url == "http://api.internal:8080"
+    assert Client(SECRET, max_retries=10)._core.max_retries == 10
 
 
 def test_constructor_rejects_a_bad_secret() -> None:

@@ -1,15 +1,14 @@
-"""purpleUMe server SDK for Python.
+"""purpleUMe SDK for Python.
 
-Three things, all for use on *your server* (never ship the API secret to a
-browser or a mobile app):
+For use on *your server* (never ship the API secret to a browser or a mobile
+app):
 
 * connection tokens signed locally: :class:`AccessToken`, :func:`create_token`
 * the REST API: :class:`Client` (standard library only) and
   :class:`AsyncClient` (needs ``httpx``: ``pip install "purpleume[async]"``)
 * webhooks: :func:`verify_webhook` and typed :class:`Event` objects
-
-This SDK does not send or receive media; that is what the Web, iOS and
-Android SDKs do.
+* taking part in rooms, for AI agents: :mod:`purpleume.rtc`, which is not
+  imported here and needs ``pip install "purpleume[rtc]"`` and Python 3.11
 """
 
 from __future__ import annotations
@@ -62,6 +61,7 @@ from .models import (
     RoomRef,
     TokenResponse,
     Track,
+    TrackLayer,
     TrackRef,
     UsagePeriod,
     UsageReport,
@@ -78,6 +78,7 @@ from .token import (
     decode_token,
     derive_public_key,
     derive_signing_seed,
+    derive_token_key_material,
     derive_verify_key,
     key_id_from_secret,
     sign_claims,
@@ -101,6 +102,7 @@ __all__ = [
     "create_token",
     "decode_token",
     "sign_claims",
+    "derive_token_key_material",
     "derive_verify_key",
     "derive_signing_seed",
     "derive_public_key",
@@ -117,6 +119,7 @@ __all__ = [
     "Room",
     "Participant",
     "Track",
+    "TrackLayer",
     "UsageReport",
     "UsagePeriod",
     "UsageTotals",

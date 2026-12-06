@@ -89,8 +89,8 @@ class ParticipantEventData:
     """``participant.joined`` / ``participant.left``.
 
     ``reason`` (``left``, ``kicked``, ``banned``, ``replaced``, ``timeout``,
-    ``room_closed``, ``account_suspended``, ``moderation``, ``server_restart``)
-    and ``duration_seconds`` are present on ``participant.left``.
+    ``room_closed``, ``account_suspended``, ``moderation``, ``server_restart``,
+    ``free_allowance_exhausted``; newer servers may send others) and ``duration_seconds`` are present on ``participant.left``.
     """
 
     room: RoomRef
@@ -174,7 +174,10 @@ class ModerationAvailabilityData:
 class FreeTierThresholdData:
     """``usage.free_tier_threshold``. ``meter``: ``free_allowance`` (the free
     tier, an amount: ``used`` / ``included`` in micro-dollars and
-    ``used_usd`` / ``allowance_usd`` in dollars) or a meter name;
+    ``used_usd`` / ``allowance_usd`` in dollars), ``spending_limit`` (Pro
+    and Business plans: ``used`` is the billed usage and ``included`` the
+    spending limit, in micro-dollars, with the same in dollars in
+    ``used_usd`` / ``allowance_usd``) or a meter name;
     ``percent`` is 80 or 100. ``period_start`` (inclusive) and ``period_end``
     (exclusive) are the billing period the free tier is counted in, as aware
     UTC datetimes."""

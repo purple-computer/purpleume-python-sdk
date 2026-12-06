@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, T
 
 from . import _ops as ops
 from . import models as m
-from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, Core, Op, Prepared, Response
+from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, Core, Op, Prepared, Response
 from .events import Event
 from .token import Grants
 
@@ -28,15 +28,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _read_capped(status: int, headers: Any, stream: Any) -> Response:
+    """The response, reading at most :data:`MAX_RESPONSE_BYTES` of the body."""
+    body = stream.read(MAX_RESPONSE_BYTES + 1)
+    lowered = {k.lower(): v for k, v in headers.items()}
+    if len(body) > MAX_RESPONSE_BYTES:
+        return Response(status, lowered, b"", too_large=True)
+    return Response(status, lowered, body)
+
+
 def _urllib_send(prepared: Prepared, timeout: float, opener: urllib.request.OpenerDirector) -> Response:
     req = urllib.request.Request(prepared.url, data=prepared.body, headers=prepared.headers, method=prepared.method)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return Response(resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read())
+            return _read_capped(resp.status, resp.headers, resp)
     except urllib.error.HTTPError as e:
         # A non-2xx answer is still a response; the core maps it to an exception.
         with e:
-            return Response(e.code, {k.lower(): v for k, v in e.headers.items()}, e.read())
+            return _read_capped(e.code, e.headers, e)
 
 
 # What a failed send can raise: URLError and timeouts are OSErrors.
@@ -50,8 +59,13 @@ class Client:
     >>> for room in client.rooms.list():
     ...     print(room.name, room.participant_count)
 
-    ``timeout`` is in seconds per attempt. Failed calls are retried up to
-    ``max_retries`` times: a 429 always (waiting as ``Retry-After`` says),
+    ``base_url`` must be https; plain ``http://`` is accepted for loopback
+    hosts only, unless ``allow_insecure_http=True``.
+    ``timeout`` is in seconds and applies to each socket operation of an
+    attempt (connecting, and each read of the response), not to the attempt
+    as a whole: a server that keeps sending slowly can make one attempt last
+    longer. (The Go and Node SDKs limit the whole attempt.) Failed calls are retried up to
+    ``max_retries`` (0 to 10) times: a 429 always (waiting as ``Retry-After`` says),
     a 5xx or a network failure only for calls that are safe to repeat.
     ``sleep``, ``clock`` and ``rand`` exist so tests can control time.
     Instances are safe to share between threads.
@@ -64,12 +78,19 @@ class Client:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        allow_insecure_http: bool = False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
         rand: Callable[[], float] = random.random,
     ) -> None:
         self._core = Core(
-            api_secret, base_url=base_url, timeout=timeout, max_retries=max_retries, clock=clock, rand=rand
+            api_secret,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=max_retries,
+            allow_insecure_http=allow_insecure_http,
+            clock=clock,
+            rand=rand,
         )
         self._sleep = sleep
         self._opener = urllib.request.build_opener(_NoRedirect)
@@ -119,9 +140,10 @@ class Client:
             except _TRANSPORT_ERRORS as e:
                 delay = core.delay_after_failure(op.request, attempt)
                 if delay is None:
-                    raise core.connection_error(op.request.method, e) from None
+                    raise core.connection_error(op.request.method, e) from e
             else:
-                delay = core.delay_after_response(op.request, attempt, response)
+                # A body too large to read is final: the same request gets the same answer.
+                delay = None if response.too_large else core.delay_after_response(op.request, attempt, response)
                 if delay is None:
                     return op.parse(core.decode(response))
             self._sleep(delay)
@@ -201,6 +223,26 @@ class Rooms(_Resource):
     def close(self, room: str, *, region: Optional[str] = None) -> None:
         """Disconnect every participant. The room can be re-created by joining again."""
         return self._c._run(ops.close_room(room, region=region))
+
+    def send_message(
+        self,
+        room: str,
+        payload: str,
+        *,
+        topic: Optional[str] = None,
+        to: Optional[Sequence[str]] = None,
+        region: Optional[str] = None,
+    ) -> None:
+        """Send a small message to the participants who have messages open.
+
+        They receive it without a sender. It is not stored: nobody gets it
+        later. ``payload`` is at most 4096 bytes of UTF-8, ``to`` names 1-16
+        identities (default: everybody in the room). Raises ``NotFoundError``
+        if the room is not open or none of ``to`` is in it. After the code
+        ``unavailable`` or a network error the message may have been
+        delivered, so it is not sent again automatically.
+        """
+        return self._c._run(ops.send_message(room, payload, topic=topic, to=to, region=region))
 
 
 class Participants(_Resource):
@@ -356,6 +398,7 @@ class Moderation(_Resource):
         allow_remote_processing: Optional[bool] = None,
         allow_external_processing: Optional[bool] = None,
         mode: Optional[str] = None,
+        allow_distillation: Optional[bool] = None,
     ) -> m.ModerationSettings:
         """Change the given settings; the ones left ``None`` are not touched."""
         return self._c._run(
@@ -363,6 +406,7 @@ class Moderation(_Resource):
                 enabled=enabled, actions=actions, thresholds=thresholds, sources=sources, fail_mode=fail_mode,
                 allow_token_override=allow_token_override, allow_remote_processing=allow_remote_processing,
                 allow_external_processing=allow_external_processing, mode=mode,
+                allow_distillation=allow_distillation,
             )  # fmt: skip
         )
 

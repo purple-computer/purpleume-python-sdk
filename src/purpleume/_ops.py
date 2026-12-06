@@ -143,10 +143,11 @@ def create_token(
         body["grants"] = grants_to_dict(grants)
     if moderation is not None:
         body["moderation"] = _bool(moderation, "moderation")
-    if max_resolution is not None:
-        body["maxResolution"] = validate_max_resolution(max_resolution)
-    if moderation_mode is not None:
-        body["moderationMode"] = validate_moderation_mode(moderation_mode)
+    # Like the Go SDK (omitempty), "" means "not set" and is left out.
+    if max_resolution is not None and validate_max_resolution(max_resolution) != "":
+        body["maxResolution"] = max_resolution
+    if moderation_mode is not None and validate_moderation_mode(moderation_mode) != "":
+        body["moderationMode"] = moderation_mode
     return Op(
         Request("POST", "/v1/tokens", body=body, retry_safe=True),
         m.parse_one(m.TokenResponse.from_dict, "token response"),
@@ -186,6 +187,29 @@ def close_room(room: str, *, region: Optional[str] = None) -> Op[None]:
     return Op(
         Request("DELETE", _room_path(room), query=_query(("region", _region(region))), retry_safe=True), _none
     )
+
+
+def send_message(
+    room: str,
+    payload: str,
+    *,
+    topic: Optional[str] = None,
+    to: Optional[Sequence[str]] = None,
+    region: Optional[str] = None,
+) -> Op[None]:
+    if not isinstance(payload, str) or not payload:
+        raise ValidationError("payload must be a non-empty string")
+    body: Dict[str, Any] = {"payload": payload}
+    if topic is not None:
+        if not isinstance(topic, str):
+            raise ValidationError("topic must be a string")
+        body["topic"] = topic
+    if to is not None:
+        if isinstance(to, str):
+            raise ValidationError("to must be a sequence of identities, not a string")
+        body["to"] = [validate_identity(i) for i in to]
+    # Not repeated after a 5xx or a network error: it may have been delivered.
+    return Op(Request("POST", _room_path(room) + "/messages", query=_query(("region", _region(region))), body=body), _none)
 
 
 def list_participants(
@@ -406,6 +430,7 @@ def update_moderation_settings(
     allow_remote_processing: Optional[bool] = None,
     allow_external_processing: Optional[bool] = None,
     mode: Optional[str] = None,
+    allow_distillation: Optional[bool] = None,
 ) -> Op[m.ModerationSettings]:
     body: Dict[str, Any] = {}
     if enabled is not None:
@@ -441,6 +466,8 @@ def update_moderation_settings(
         body["allowRemoteProcessing"] = _bool(allow_remote_processing, "allow_remote_processing")
     if allow_external_processing is not None:
         body["allowExternalProcessing"] = _bool(allow_external_processing, "allow_external_processing")
+    if allow_distillation is not None:
+        body["allowDistillation"] = _bool(allow_distillation, "allow_distillation")
     return Op(
         Request("PATCH", "/v1/moderation/settings", body=body, retry_safe=True),
         m.parse_one(m.ModerationSettings.from_dict, "moderation settings"),

@@ -8,9 +8,7 @@ secret but an Ed25519 key derived from it, the same derivation the server does
     seed       = HMAC-SHA256(key=verify_key, message="rtc-token-ed25519-v1")
 
 purpleUMe's media nodes hold only the public key: it verifies tokens but can
-neither create them nor call the REST API. ``algorithm="HS256"`` signs the
-legacy format (HMAC-SHA256 with ``verify_key``), which the platform accepts
-only during a transition period.
+neither create them nor call the REST API.
 
 The output is byte-for-byte what the server's Go implementation produces for
 the same claims (checked against ``internal/token/testdata/vectors.json``).
@@ -25,6 +23,7 @@ import json
 import re
 import secrets
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -39,11 +38,11 @@ __all__ = [
     "decode_token",
     "derive_public_key",
     "derive_signing_seed",
+    "derive_token_key_material",
     "derive_verify_key",
     "key_id_from_secret",
     "sign_claims",
     "ALG_EDDSA",
-    "ALG_HS256",
     "AUDIENCE",
     "DEFAULT_TTL",
     "MIN_TTL",
@@ -54,10 +53,8 @@ __all__ = [
 ]
 
 AUDIENCE = "rtc"
-#: Default signing algorithm: Ed25519 with the key derived from the API secret.
+#: Signing algorithm: Ed25519 with the key derived from the API secret.
 ALG_EDDSA = "EdDSA"
-#: Legacy signing algorithm, accepted by the platform only during a transition period.
-ALG_HS256 = "HS256"
 MIN_TTL = 60
 DEFAULT_TTL = 3600
 MAX_TTL = 86400
@@ -78,7 +75,7 @@ _IDENTITY_RE = re.compile(r"[A-Za-z0-9_.:@-]{1,128}")
 _REGION_RE = re.compile(r"[a-z]{3}[0-9]?|global")
 _JTI_RE = re.compile(r"[\x21-\x7e]{1,%d}" % _MAX_JTI_LENGTH)
 _ULID = r"[0-7][0-9A-HJKMNP-TV-Z]{25}"
-_SECRET_RE = re.compile(r"pum_sk_(%s)_[A-Za-z0-9_-]+" % _ULID)
+_SECRET_RE = re.compile(r"pum_sk_(%s)_[A-Za-z0-9_-]{43}" % _ULID)
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
@@ -163,6 +160,8 @@ class Grants:
     publish: Optional[bool] = None
     subscribe: Optional[bool] = None
     sources: Optional[Sequence[str]] = None
+    #: The participant may send messages to the room. Receiving them needs no grant.
+    message: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Validated wire form, members in the order the server writes them."""
@@ -175,6 +174,9 @@ class Grants:
             out["subscribe"] = subscribe
         if self.sources is not None:
             out["sources"] = validate_sources(self.sources)
+        message = _opt_bool(self.message, "grants.message")
+        if message is not None:
+            out["message"] = message
         return out
 
 
@@ -183,10 +185,10 @@ def grants_to_dict(grants: object) -> Dict[str, Any]:
     if isinstance(grants, Grants):
         return grants.to_dict()
     if isinstance(grants, Mapping):
-        unknown = set(grants) - {"publish", "subscribe", "sources"}
+        unknown = set(grants) - {"publish", "subscribe", "sources", "message"}
         if unknown:
             raise ValidationError("grants has unknown members: %s" % ", ".join(sorted(map(str, unknown))))
-        return Grants(grants.get("publish"), grants.get("subscribe"), grants.get("sources")).to_dict()
+        return Grants(grants.get("publish"), grants.get("subscribe"), grants.get("sources"), grants.get("message")).to_dict()
     raise ValidationError("grants must be a Grants instance")
 
 
@@ -204,25 +206,37 @@ def key_id_from_secret(api_secret: str) -> str:
     return "key_" + m.group(1)
 
 
-def derive_verify_key(api_secret: str) -> bytes:
-    """Return ``HMAC-SHA256(key=secret, message="rtc-token-v1")``: the legacy HS256 key and the input of the Ed25519 seed."""
+def derive_token_key_material(api_secret: str) -> bytes:
+    """Return ``HMAC-SHA256(key=secret, message="rtc-token-v1")``: the input of the Ed25519 seed.
+
+    Whoever has it can sign tokens, so keep it as secret as the API secret. It does not
+    verify anything; to verify a token, use :func:`derive_public_key`.
+    """
     return hmac.new(api_secret.encode("utf-8"), _DERIVE_LABEL, hashlib.sha256).digest()
 
 
+def derive_verify_key(api_secret: str) -> bytes:
+    """Deprecated: the old name of :func:`derive_token_key_material`.
+
+    Despite the name, its result signs tokens and must be kept secret. This name will be
+    removed in a later version.
+    """
+    warnings.warn(
+        "derive_verify_key is deprecated: use derive_token_key_material (its result signs tokens; keep it secret)",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return derive_token_key_material(api_secret)
+
+
 def derive_signing_seed(api_secret: str) -> bytes:
-    """Return the 32-byte Ed25519 seed tokens are signed with: ``HMAC-SHA256(key=verify_key, message="rtc-token-ed25519-v1")``."""
-    return hmac.new(derive_verify_key(api_secret), _SIGNING_KEY_LABEL, hashlib.sha256).digest()
+    """Return the 32-byte Ed25519 seed tokens are signed with: ``HMAC-SHA256(key=key_material, message="rtc-token-ed25519-v1")``."""
+    return hmac.new(derive_token_key_material(api_secret), _SIGNING_KEY_LABEL, hashlib.sha256).digest()
 
 
 def derive_public_key(api_secret: str) -> str:
     """Return the Ed25519 public key that verifies the key's tokens, base64url without padding."""
     return _b64(_ed25519.public_key(derive_signing_seed(api_secret)))
-
-
-def _check_algorithm(algorithm: object) -> str:
-    if algorithm not in (ALG_EDDSA, ALG_HS256):
-        raise ValidationError('algorithm must be "EdDSA" or "HS256"')
-    return str(algorithm)
 
 
 def _b64(data: bytes) -> str:
@@ -259,7 +273,8 @@ RESOLUTIONS = ("audio", "720p", "1080p", "2160p")
 
 
 def validate_max_resolution(value: object) -> str:
-    if not isinstance(value, str) or value not in RESOLUTIONS:
+    """Return ``value`` if it is a maximum resolution; ``""`` means "not set" (720p), like the server."""
+    if not isinstance(value, str) or (value != "" and value not in RESOLUTIONS):
         raise ValidationError('max_resolution must be "audio", "720p", "1080p" or "2160p"')
     return value
 
@@ -271,7 +286,8 @@ MODERATION_MODES = ("auto", "fixed")
 
 
 def validate_moderation_mode(value: object) -> str:
-    if not isinstance(value, str) or value not in MODERATION_MODES:
+    """Return ``value`` if it is a moderation mode; ``""`` means "not set" (the project's setting), like the server."""
+    if not isinstance(value, str) or (value != "" and value not in MODERATION_MODES):
         raise ValidationError('moderation_mode must be "auto" or "fixed"')
     return value
 
@@ -321,33 +337,29 @@ def _normalize_claims(key_id: str, claims: Mapping[str, Any]) -> Dict[str, Any]:
     moderation = _opt_bool(claims.get("moderation"), "moderation")
     if moderation is not None:
         out["moderation"] = moderation
+    # Like Go's omitempty: an empty maxResolution / moderationMode is left out.
     max_resolution = claims.get("maxResolution")
-    if max_resolution is not None:
-        out["maxResolution"] = validate_max_resolution(max_resolution)
+    if max_resolution is not None and validate_max_resolution(max_resolution) != "":
+        out["maxResolution"] = max_resolution
     moderation_mode = claims.get("moderationMode")
-    if moderation_mode is not None:
-        out["moderationMode"] = validate_moderation_mode(moderation_mode)
+    if moderation_mode is not None and validate_moderation_mode(moderation_mode) != "":
+        out["moderationMode"] = moderation_mode
     return out
 
 
-def sign_claims(api_secret: str, claims: Mapping[str, Any], *, algorithm: str = ALG_EDDSA) -> str:
+def sign_claims(api_secret: str, claims: Mapping[str, Any]) -> str:
     """Low level: sign a complete claim set (``sub``, ``jti``, ``iat``, ``exp``, ``room``, ``region``, ...).
 
     ``iss`` and ``aud`` are filled in; ``nbf`` defaults to ``iat``. The output
-    is deterministic (Ed25519 signatures are). ``algorithm`` is ``"EdDSA"``
-    (the default) or the legacy ``"HS256"``. Most callers want
+    is deterministic (Ed25519 signatures are). Most callers want
     :meth:`AccessToken.mint`.
     """
-    alg = _check_algorithm(algorithm)
     key_id = key_id_from_secret(api_secret)
     ordered = _normalize_claims(key_id, claims)
     # The key id is validated (prefix + ULID), so it needs no JSON escaping.
-    header = '{"alg":"%s","typ":"JWT","kid":"%s"}' % (alg, key_id)
+    header = '{"alg":"%s","typ":"JWT","kid":"%s"}' % (ALG_EDDSA, key_id)
     signing_input = (_b64(header.encode("ascii")) + "." + _b64(_encode_json(ordered))).encode("ascii")
-    if alg == ALG_HS256:
-        sig = hmac.new(derive_verify_key(api_secret), signing_input, hashlib.sha256).digest()
-    else:
-        sig = _ed25519.sign(derive_signing_seed(api_secret), signing_input)
+    sig = _ed25519.sign(derive_signing_seed(api_secret), signing_input)
     return signing_input.decode("ascii") + "." + _b64(sig)
 
 
@@ -363,18 +375,11 @@ class AccessToken:
     >>> token = AccessToken(api_secret).mint(room="standup", identity="user-42")
     """
 
-    __slots__ = ("_secret", "_key_id", "_algorithm")
+    __slots__ = ("_secret", "_key_id")
 
-    def __init__(self, api_secret: str, *, algorithm: str = ALG_EDDSA) -> None:
-        """``algorithm`` is ``"EdDSA"`` (the default) or the legacy ``"HS256"``."""
+    def __init__(self, api_secret: str) -> None:
         self._key_id = key_id_from_secret(api_secret)
-        self._algorithm = _check_algorithm(algorithm)
         self._secret = api_secret
-
-    @property
-    def algorithm(self) -> str:
-        """The JWS algorithm tokens are signed with."""
-        return self._algorithm
 
     @property
     def public_key(self) -> str:
@@ -412,7 +417,8 @@ class AccessToken:
         the project's default region. ``ttl`` is in seconds (60..86400). ``now``
         (Unix seconds) and ``jti`` exist for tests; leave them out otherwise.
         ``max_resolution`` is the room's maximum resolution: ``"audio"``,
-        ``"720p"`` (the default) or ``"1080p"`` (Pro plan); it sets the price
+        ``"720p"`` (the default), ``"1080p"`` (Business plan) or ``"2160p"``
+        (4K, Enterprise plan); it sets the price
         of the room's participant minutes and its bitrate caps, and the first
         participant who opens the room fixes it.
         ``moderation_mode`` is the room's moderation mode: ``"auto"`` (one
@@ -441,7 +447,7 @@ class AccessToken:
             "maxResolution": max_resolution,
             "moderationMode": moderation_mode,
         }
-        return sign_claims(self._secret, claims, algorithm=self._algorithm)
+        return sign_claims(self._secret, claims)
 
 
 def create_token(
@@ -459,10 +465,9 @@ def create_token(
     jti: Optional[str] = None,
     max_resolution: Optional[str] = None,
     moderation_mode: Optional[str] = None,
-    algorithm: str = ALG_EDDSA,
 ) -> str:
-    """Shorthand for ``AccessToken(api_secret, algorithm=algorithm).mint(...)``."""
-    return AccessToken(api_secret, algorithm=algorithm).mint(
+    """Shorthand for ``AccessToken(api_secret).mint(...)``."""
+    return AccessToken(api_secret).mint(
         room=room, identity=identity, region=region, ttl=ttl, name=name,
         metadata=metadata, grants=grants, moderation=moderation, now=now, jti=jti,
         max_resolution=max_resolution, moderation_mode=moderation_mode,

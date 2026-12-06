@@ -9,6 +9,7 @@ value or an exception.
 from __future__ import annotations
 
 import email.utils
+import ipaddress
 import json
 import random
 import time
@@ -80,11 +81,17 @@ class Prepared:
     body: Optional[bytes]
 
 
+#: A response body larger than this is not read (the Go and Node SDKs stop at the same size).
+MAX_RESPONSE_BYTES = 16 << 20
+
+
 @dataclass(frozen=True)
 class Response:
     status: int
     headers: Mapping[str, str]  # keys lowercased
     body: bytes
+    #: The body was larger than :data:`MAX_RESPONSE_BYTES` and was not read (``body`` is empty).
+    too_large: bool = False
 
 
 def segment(value: str) -> str:
@@ -121,6 +128,19 @@ _STATUS_CODES = {
 }
 
 
+#: The most ``max_retries`` may be (as in the Go and Node SDKs).
+MAX_RETRIES_LIMIT = 10
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class Core:
     def __init__(
         self,
@@ -129,6 +149,7 @@ class Core:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        allow_insecure_http: bool = False,
         clock: Callable[[], float] = time.time,
         rand: Callable[[], float] = random.random,
     ) -> None:
@@ -137,14 +158,27 @@ class Core:
         if not isinstance(base_url, str):
             raise ValidationError("base_url must be a string")
         parts = urlsplit(base_url)
-        if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
-            raise ValidationError("base_url must be an http(s) URL without query or fragment")
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.query
+            or parts.fragment
+            or "@" in parts.netloc
+        ):
+            raise ValidationError("base_url must be an absolute http(s) URL without query, fragment or credentials")
+        # Like the Go and Node SDKs: plain http only to a loopback host, unless allowed explicitly.
+        if parts.scheme == "http" and not allow_insecure_http and not _is_loopback(parts.hostname):
+            raise ValidationError("base_url must use https (http is accepted for loopback hosts only)")
         self.base_url = base_url.rstrip("/")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             raise ValidationError("timeout must be a positive number of seconds")
         self.timeout = float(timeout)
-        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-            raise ValidationError("max_retries must be an integer >= 0")
+        if (
+            isinstance(max_retries, bool)
+            or not isinstance(max_retries, int)
+            or not 0 <= max_retries <= MAX_RETRIES_LIMIT
+        ):
+            raise ValidationError("max_retries must be an integer between 0 and %d" % MAX_RETRIES_LIMIT)
         self.max_retries = max_retries
         self._clock = clock
         self._rand = rand
@@ -205,7 +239,8 @@ class Core:
             return None
         if response.status == 429:
             wait = self._retry_after(response)
-            if wait is None:
+            if wait is None or wait <= 0:
+                # Retry-After: 0 (or a date in the past) would mean no wait at all; back off as Go and Node do.
                 return self._backoff(attempt)
             return None if wait > MAX_RETRY_AFTER else wait
         if response.status >= 500 and request.retry_safe:
@@ -225,6 +260,13 @@ class Core:
 
     def decode(self, response: Response) -> Any:
         """Return the decoded JSON body of a 2xx response (``None`` if empty) or raise."""
+        if response.too_large:
+            raise APIError(
+                "the API returned a body larger than %d bytes" % MAX_RESPONSE_BYTES,
+                code="invalid_response",
+                status=response.status,
+                request_id=response.headers.get("x-request-id") or None,
+            )
         if 200 <= response.status < 300:
             if response.status == 204 or not response.body.strip():
                 return None
@@ -261,8 +303,57 @@ class Core:
 
     @staticmethod
     def connection_error(method: str, cause: BaseException) -> APIConnectionError:
-        # Only the exception type: its text can quote the URL or proxy credentials.
-        return APIConnectionError("%s request failed without a response (%s)" % (method, type(cause).__name__))
+        """The error for a send that got no response; raise it ``from cause``.
+
+        The message names the kind of failure and the exception type, never
+        the exception's text, which can quote the URL or proxy credentials.
+        The original exception stays available as ``__cause__``.
+        """
+        kind = failure_kind(cause)
+        return APIConnectionError(
+            "%s request failed without a response: %s (%s)" % (method, kind, type(cause).__name__)
+        )
+
+
+def _chain(err: BaseException) -> "list[BaseException]":
+    """``err`` and what it wraps (``reason`` of a URLError, ``__cause__``, ``__context__``)."""
+    seen: "list[BaseException]" = []
+    todo: "list[Optional[BaseException]]" = [err]
+    while todo and len(seen) < 16:
+        e = todo.pop(0)
+        if e is None or any(e is s for s in seen):
+            continue
+        seen.append(e)
+        reason = getattr(e, "reason", None)
+        todo.extend([reason if isinstance(reason, BaseException) else None, e.__cause__, e.__context__])
+    return seen
+
+
+def failure_kind(err: BaseException) -> str:
+    """What kind of network failure ``err`` is, for the message of :class:`APIConnectionError`."""
+    import socket
+    import ssl
+
+    chain = _chain(err)
+    names = {type(e).__name__ for e in chain}
+    for e in chain:
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return "TLS certificate verification failed"
+    if any("Proxy" in n for n in names):
+        return "proxy error"
+    for e in chain:
+        if isinstance(e, socket.gaierror):
+            return "DNS lookup failed"
+    if any(isinstance(e, (socket.timeout, TimeoutError)) for e in chain) or any("Timeout" in n for n in names):
+        return "timed out"
+    for e in chain:
+        if isinstance(e, ssl.SSLError):
+            return "TLS error"
+        if isinstance(e, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(e, ConnectionResetError):
+            return "connection reset"
+    return "network error"
 
 
 def _error_envelope(body: bytes) -> Mapping[str, Any]:

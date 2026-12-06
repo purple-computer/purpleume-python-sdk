@@ -24,7 +24,7 @@ from typing import (
 
 from . import _ops as ops
 from . import models as m
-from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, Core, Op, Response
+from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, Core, Op, Response
 from .events import Event
 from .token import Grants
 
@@ -36,6 +36,19 @@ __all__ = ["AsyncClient"]
 T = TypeVar("T")
 
 
+async def _read_capped(r: "httpx.Response") -> Response:
+    """The response, reading at most :data:`MAX_RESPONSE_BYTES` of the body."""
+    headers = {k.lower(): v for k, v in r.headers.items()}
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in r.aiter_bytes():
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            return Response(r.status_code, headers, b"", too_large=True)
+        chunks.append(chunk)
+    return Response(r.status_code, headers, b"".join(chunks))
+
+
 class AsyncClient:
     """purpleUMe REST API client for asyncio. Same methods as :class:`purpleume.Client`.
 
@@ -43,8 +56,12 @@ class AsyncClient:
     ...     async for room in client.rooms.list():
     ...         print(room.name)
 
-    Pass ``http_client`` to reuse your own ``httpx.AsyncClient`` (it is then
+    ``base_url`` must be https; plain ``http://`` is accepted for loopback
+    hosts only, unless ``allow_insecure_http=True``. Pass ``http_client`` to reuse your own ``httpx.AsyncClient`` (it is then
     not closed by :meth:`aclose`). Redirects are never followed.
+    ``timeout`` is in seconds and, as in httpx, applies to each operation of
+    an attempt (connecting, writing, each read), not to the attempt as a
+    whole. Wrap a call in ``asyncio.wait_for`` to limit it end to end.
     """
 
     def __init__(
@@ -54,6 +71,7 @@ class AsyncClient:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        allow_insecure_http: bool = False,
         http_client: Optional["httpx.AsyncClient"] = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.time,
@@ -67,7 +85,13 @@ class AsyncClient:
                 "(the synchronous purpleume.Client has no dependencies)"
             ) from None
         self._core = Core(
-            api_secret, base_url=base_url, timeout=timeout, max_retries=max_retries, clock=clock, rand=rand
+            api_secret,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=max_retries,
+            allow_insecure_http=allow_insecure_http,
+            clock=clock,
+            rand=rand,
         )
         self._sleep = sleep
         self._httpx = httpx
@@ -116,21 +140,25 @@ class AsyncClient:
         attempt = 0
         while True:
             try:
-                r = await self._http.request(
+                request = self._http.build_request(
                     prepared.method,
                     prepared.url,
                     headers=prepared.headers,
                     content=prepared.body,
                     timeout=core.timeout,
-                    follow_redirects=False,
                 )
-                response = Response(r.status_code, {k.lower(): v for k, v in r.headers.items()}, r.content)
+                r = await self._http.send(request, follow_redirects=False, stream=True)
+                try:
+                    response = await _read_capped(r)
+                finally:
+                    await r.aclose()
             except self._httpx.HTTPError as e:
                 delay = core.delay_after_failure(op.request, attempt)
                 if delay is None:
-                    raise core.connection_error(op.request.method, e) from None
+                    raise core.connection_error(op.request.method, e) from e
             else:
-                delay = core.delay_after_response(op.request, attempt, response)
+                # A body too large to read is final: the same request gets the same answer.
+                delay = None if response.too_large else core.delay_after_response(op.request, attempt, response)
                 if delay is None:
                     return op.parse(core.decode(response))
             await self._sleep(delay)
@@ -203,6 +231,17 @@ class AsyncRooms(_Resource):
 
     async def close(self, room: str, *, region: Optional[str] = None) -> None:
         return await self._c._run(ops.close_room(room, region=region))
+
+    async def send_message(
+        self,
+        room: str,
+        payload: str,
+        *,
+        topic: Optional[str] = None,
+        to: Optional[Sequence[str]] = None,
+        region: Optional[str] = None,
+    ) -> None:
+        return await self._c._run(ops.send_message(room, payload, topic=topic, to=to, region=region))
 
 
 class AsyncParticipants(_Resource):
@@ -350,12 +389,14 @@ class AsyncModeration(_Resource):
         allow_remote_processing: Optional[bool] = None,
         allow_external_processing: Optional[bool] = None,
         mode: Optional[str] = None,
+        allow_distillation: Optional[bool] = None,
     ) -> m.ModerationSettings:
         return await self._c._run(
             ops.update_moderation_settings(
                 enabled=enabled, actions=actions, thresholds=thresholds, sources=sources, fail_mode=fail_mode,
                 allow_token_override=allow_token_override, allow_remote_processing=allow_remote_processing,
                 allow_external_processing=allow_external_processing, mode=mode,
+                allow_distillation=allow_distillation,
             )  # fmt: skip
         )
 

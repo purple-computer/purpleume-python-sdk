@@ -60,7 +60,7 @@ def test_source_stays_python_39_compatible() -> None:
         if path.name != "_version.py":
             assert "from __future__ import annotations" in text, path.name
         for node in ast.walk(tree):
-            assert not isinstance(node, ast.Match), "%s uses match" % path.name
+            assert not isinstance(node, getattr(ast, "Match", ())), "%s uses match" % path.name
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "dataclass":
                 kw = {k.arg for k in node.keywords}
                 assert not kw & {"slots", "kw_only", "match_args"}, "%s: 3.10+ dataclass option" % path.name

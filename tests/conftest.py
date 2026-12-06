@@ -42,6 +42,7 @@ class Stub:
     url: str = ""
     requests: List[Recorded] = field(default_factory=list)
     replies: List[Reply] = field(default_factory=list)
+    routes: Dict[str, Reply] = field(default_factory=dict)  # always the same answer, by target
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def reply(self, status: int = 200, body: Any = None, headers: Optional[Dict[str, str]] = None) -> None:
@@ -52,8 +53,10 @@ class Stub:
         headers = extra.pop("headers", None)
         self.reply(status, {"error": dict(code=code, message=message, **extra)}, headers)
 
-    def next_reply(self) -> Reply:
+    def next_reply(self, target: str) -> Reply:
         with self.lock:
+            if target in self.routes:
+                return self.routes[target]
             if self.replies:
                 return self.replies.pop(0)
         return (500, {}, b'{"error":{"code":"internal","message":"stub: no reply queued"}}')
@@ -73,7 +76,7 @@ def stub() -> Iterator[Stub]:
                 state.requests.append(
                     Recorded(self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body)
                 )
-            status, headers, raw = state.next_reply()
+            status, headers, raw = state.next_reply(self.path)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)

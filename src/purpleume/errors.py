@@ -44,6 +44,7 @@ class ErrorCode:
     PAYMENT_METHOD_REQUIRED = "payment_method_required"
     WEBHOOK_DISABLED = "webhook_disabled"
     INTERNAL = "internal"
+    UNAVAILABLE = "unavailable"
 
     #: Every code above, in the order of the API document.
     ALL: Tuple[str, ...] = (
@@ -61,6 +62,7 @@ class ErrorCode:
         PAYMENT_METHOD_REQUIRED,
         WEBHOOK_DISABLED,
         INTERNAL,
+        UNAVAILABLE,
     )
 
     @classmethod
