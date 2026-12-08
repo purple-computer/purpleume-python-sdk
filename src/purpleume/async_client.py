@@ -18,13 +18,14 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Type,
     TypeVar,
 )
 
 from . import _ops as ops
 from . import models as m
-from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, Core, Op, Response
+from ._core import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, Core, Op, Prepared, Response
 from .events import Event
 from .token import Grants
 
@@ -59,9 +60,8 @@ class AsyncClient:
     ``base_url`` must be https; plain ``http://`` is accepted for loopback
     hosts only, unless ``allow_insecure_http=True``. Pass ``http_client`` to reuse your own ``httpx.AsyncClient`` (it is then
     not closed by :meth:`aclose`). Redirects are never followed.
-    ``timeout`` is in seconds and, as in httpx, applies to each operation of
-    an attempt (connecting, writing, each read), not to the attempt as a
-    whole. Wrap a call in ``asyncio.wait_for`` to limit it end to end.
+    ``timeout`` is in seconds and limits each attempt as a whole (connecting,
+    sending, reading the whole response), as in the Go and Node SDKs.
     """
 
     def __init__(
@@ -134,33 +134,42 @@ class AsyncClient:
     ) -> None:
         await self.aclose()
 
+    async def _attempt(self, prepared: Prepared, timeout: float) -> Response:
+        """Sends once and reads the whole response (httpx's timeout limits each operation)."""
+        request = self._http.build_request(
+            prepared.method,
+            prepared.url,
+            headers=prepared.headers,
+            content=prepared.body,
+            timeout=timeout,
+        )
+        r = await self._http.send(request, follow_redirects=False, stream=True)
+        try:
+            return await _read_capped(r)
+        finally:
+            await r.aclose()
+
     async def _run(self, op: Op[T]) -> T:
         core = self._core
         prepared = core.prepare(op.request)
         attempt = 0
+        uncertain = False  # an earlier try may have been applied
         while True:
             try:
-                request = self._http.build_request(
-                    prepared.method,
-                    prepared.url,
-                    headers=prepared.headers,
-                    content=prepared.body,
-                    timeout=core.timeout,
-                )
-                r = await self._http.send(request, follow_redirects=False, stream=True)
-                try:
-                    response = await _read_capped(r)
-                finally:
-                    await r.aclose()
-            except self._httpx.HTTPError as e:
+                response = await asyncio.wait_for(self._attempt(prepared, core.timeout), core.timeout)
+            except (self._httpx.HTTPError, asyncio.TimeoutError) as e:
                 delay = core.delay_after_failure(op.request, attempt)
                 if delay is None:
                     raise core.connection_error(op.request.method, e) from e
+                uncertain = True
             else:
+                if core.done_if_gone(op.request, uncertain, response):
+                    return op.parse(None)
                 # A body too large to read is final: the same request gets the same answer.
                 delay = None if response.too_large else core.delay_after_response(op.request, attempt, response)
                 if delay is None:
                     return op.parse(core.decode(response))
+                uncertain = uncertain or response.status >= 500
             await self._sleep(delay)
             attempt += 1
 
@@ -169,12 +178,14 @@ class AsyncClient:
 
         async def generate() -> AsyncIterator[T]:
             op, cursor = first, None
+            seen: Set[str] = set()  # a cursor that comes back would go round for ever
             while True:
                 page = await self._run(op)
                 for item in page.data:
                     yield item
-                if not page.next_cursor or page.next_cursor == cursor:
+                if not page.next_cursor or page.next_cursor == cursor or page.next_cursor in seen:
                     return
+                seen.add(page.next_cursor)
                 cursor = page.next_cursor
                 op = make(cursor)
 

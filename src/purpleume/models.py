@@ -304,16 +304,27 @@ class RegionModeration:
 
 @dataclass(frozen=True)
 class RegionEdge:
-    """An edge media node of a region. Users normally connect through an edge."""
+    """An edge media node of a region. Users normally connect through an edge.
+
+    ``pop`` is the edge's location (for example ``nrt``): edges with the same
+    ``pop`` share the network path. Empty when the server does not say.
+    """
 
     id: str
     name: str
     rtc_url: str
     ping_url: str
+    pop: str = ""
 
     @classmethod
     def from_dict(cls, d: JSON) -> "RegionEdge":
-        return cls(id=_str(d, "id"), name=_opt_str(d, "name") or "", rtc_url=_str(d, "rtcUrl"), ping_url=_str(d, "pingUrl"))
+        return cls(
+            id=_str(d, "id"),
+            name=_opt_str(d, "name") or "",
+            rtc_url=_str(d, "rtcUrl"),
+            ping_url=_str(d, "pingUrl"),
+            pop=_opt_str(d, "pop") or "",
+        )
 
 
 @dataclass(frozen=True)

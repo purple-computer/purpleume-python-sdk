@@ -56,6 +56,7 @@ from ._types import (
     parse_layers,
     parse_limits,
     parse_moderation,
+    parse_pause,
     parse_status,
     text,
 )
@@ -110,15 +111,35 @@ _AGAIN = {
 }
 
 
+def _kicked_code(reason: object) -> int:
+    """The close code that follows a ``kicked`` notice with ``reason``. An
+    unknown reason counts as ``kicked`` (4000)."""
+    if reason == "room_closed":
+        return 4001
+    if reason == "replaced":
+        return 4003
+    if reason in ("account_suspended", "free_allowance_exhausted", "spending_limit"):
+        return 4403
+    return 4000
+
+
 def classify(info: CloseInfo, error: Optional[RTCError] = None) -> _Ending:
     """What a close code asks for (docs/protocol.md, section 6)."""
-    error = error or info.error("the connection was lost")
-    if info.code in _FINAL:
-        return _Ending("final", _FINAL[info.code], error)
-    if info.code in _AGAIN:
-        kind, reason = _AGAIN[info.code]
+    # After a kicked notice the server is done with this session, whatever
+    # code the close then carries (a dropped socket gives 1006): the notice's
+    # reason says which code it meant.
+    if info.kicked is not None and _classify_code(info.code, None).kind != "final":
+        info = CloseInfo(_kicked_code(info.kicked.get("reason")), fatal=info.fatal, kicked=info.kicked)
+    return _classify_code(info.code, error or info.error("the connection was lost"))
+
+
+def _classify_code(code: int, error: Optional[RTCError]) -> _Ending:
+    if code in _FINAL:
+        return _Ending("final", _FINAL[code], error)
+    if code in _AGAIN:
+        kind, reason = _AGAIN[code]
         return _Ending(kind, reason, error)
-    if 4000 <= info.code <= 4999:
+    if 4000 <= code <= 4999:
         return _Ending("final", "unknown", error)
     return _Ending("resume", "reconnect_failed", error)
 
@@ -332,13 +353,17 @@ class Room:
 
     def set_muted(self, audio: AudioSource, muted: bool) -> None:
         """Mutes or unmutes an own track. What is played while it is muted is
-        not heard. A track that the server has muted can only be unmuted there."""
+        not heard. A track that the server has muted can only be unmuted there:
+        unmuting it raises ``forbidden`` and changes nothing. Muting works while
+        the server mutes the track too, and the track then stays muted when the
+        server lifts its mute (``Publication.muted_by_publisher``)."""
         t = self._own(audio)
         if t.server_muted and not muted:
             raise RTCError("forbidden", "the track was muted by the server")
         if t.muted == muted:
             return
-        self._set_local_muted(t, muted)
+        t.muted = muted
+        self._apply_mute(t)
         if t.pub is not None and self._conn is not None:  # without a connection it is said again later
             n = self._conn.send({"type": "mute", "trackSid": t.pub._sid, "muted": muted})
             if len(self._pending_mutes) >= MAX_PENDING_MUTES:
@@ -448,10 +473,25 @@ class Room:
             self._local._pubs.remove(t.pub)
             t.pub = None
 
-    def _set_local_muted(self, t: LocalTrack, muted: bool) -> None:
-        t.muted = t.audio._muted = muted
-        if t.pub is not None:
-            t.pub._muted = muted
+    def _apply_mute(self, t: LocalTrack) -> bool:
+        """Makes an own track send, and its publication report, what the
+        publisher's mute and the server's together call for. Returns whether
+        the publication changed: muted, or who holds the mute."""
+        muted = t.audio._muted = t.muted or t.server_muted
+        pub = t.pub
+        if pub is None:
+            return False
+        changed = (pub._muted, pub._muted_by_server, pub._muted_by_publisher) != (muted, t.server_muted, t.muted)
+        pub._muted, pub._muted_by_server, pub._muted_by_publisher = muted, t.server_muted, t.muted
+        return changed
+
+    def _drop_server_mutes(self) -> None:
+        """A new session: a mute by the server was about the old tracks, and is
+        not the publisher's. The publisher's own mute stands and is said with
+        the new publication."""
+        for t in self._locals:
+            t.server_muted = False
+            self._apply_mute(t)
 
     def _subscription(self, pub: Publication) -> Optional[Subscription]:
         return next((s for s in self._subs if s.pub is pub), None)
@@ -507,7 +547,9 @@ class Room:
     async def _start(
         self, on_event: Optional[EventHandler], on_message: Optional[MessageHandler], messages: bool
     ) -> None:
-        self._endpoints = await choose_endpoints(self._claims.region, self._url, self._api_url, self._edges)
+        self._endpoints = await choose_endpoints(
+            self._claims.region, self._url, self._api_url, self._edges, room=self._claims.room
+        )
         while True:
             try:
                 conn, joined = await dial_and_join(self._endpoints[self._current].url, self._token, None)
@@ -629,7 +671,12 @@ class Room:
             if fresh and not reselected and not stay:
                 reselected = True
                 self._endpoints = await choose_endpoints(
-                    self._claims.region, self._url, self._api_url, self._edges, self._endpoints[self._current].url
+                    self._claims.region,
+                    self._url,
+                    self._api_url,
+                    self._edges,
+                    self._endpoints[self._current].url,
+                    self._claims.room,
                 )
                 self._current = following = 0
 
@@ -664,7 +711,7 @@ class Room:
         token = await get_token()
         claims = read_claims(token)
         if claims.region != self._claims.region:
-            self._endpoints = await choose_endpoints(claims.region, self._url, self._api_url, self._edges)
+            self._endpoints = await choose_endpoints(claims.region, self._url, self._api_url, self._edges, room=claims.room)
             self._current = 0
         self._token, self._claims = token, claims
 
@@ -809,9 +856,7 @@ class Room:
                 self._remove_publication(part, pub)
         for t in self._locals:
             self._forget_pub(t)
-            if t.server_muted:  # that was about the old track
-                t.server_muted = False
-                self._set_local_muted(t, False)
+        self._drop_server_mutes()
         for w in others:
             known = self.participant(w["identity"])
             if known is None:
@@ -861,16 +906,24 @@ class Room:
         t = next((t for t in self._locals if t.pub is not None and t.pub._sid == w.get("sid")), None)
         if t is None or t.pub is None:
             return
+        # A mute by the server is the server's to lift; the publisher's own is
+        # the program's to state, and is kept apart from the server's.
         muted = w.get("muted") is True
-        lifted = t.server_muted and not muted
-        t.server_muted = muted and w.get("mutedBy") == "server"
-        if t.server_muted or lifted:
+        if muted and w.get("mutedBy") == "server":
+            t.server_muted = True
+            # The server takes the publisher's mute while it mutes the track
+            # too; ours may have been lost with the connection.
+            if t.muted:
+                conn.send({"type": "mute", "trackSid": t.pub._sid, "muted": True})
+        else:
+            # An unknown mutedBy counts as the publisher's. A server mute from
+            # before the drop was lifted during it.
+            t.server_muted = False
             if t.muted != muted:
-                self._set_local_muted(t, muted)
-                self._emit(TrackMuted(self._local, t.pub, muted))
-        elif t.muted != muted:
-            # Our last word was lost with the connection: say it again.
-            conn.send({"type": "mute", "trackSid": t.pub._sid, "muted": t.muted})
+                # Our last word was lost with the connection: say it again.
+                conn.send({"type": "mute", "trackSid": t.pub._sid, "muted": t.muted})
+        if self._apply_mute(t):
+            self._emit(TrackMuted(self._local, t.pub, t.pub._muted))
 
     # --- participants and tracks ---
 
@@ -1014,9 +1067,13 @@ class Room:
         """Makes ``t`` the track ``sid``."""
         if t.pub is not None and t.pub._sid == sid:
             return
+        if t.pub is not None:
+            # A mute by the server was about the old track; the server says so
+            # again for the new one if it still holds one.
+            t.server_muted = False
         self._forget_pub(t)
         t.pub = Publication(self, self._local, sid, t.kind, t.source)
-        t.pub._muted = t.muted
+        self._apply_mute(t)
         self._local._pubs.append(t.pub)
         if t.muted:  # the new session does not know
             conn.send({"type": "mute", "trackSid": sid, "muted": True})
@@ -1088,13 +1145,26 @@ class Room:
         if part is None or pub is None:
             return
         muted = m.get("muted") is True
-        changed, pub._muted = pub._muted != muted, muted
-        for t in self._locals:
-            if t.pub is pub:  # only the server tells us about our own
-                self._set_local_muted(t, muted)
-                t.server_muted = muted
-        if changed:
-            self._emit(TrackMuted(part, pub, muted))
+        t = next((t for t in self._locals if t.pub is pub), None)
+        if t is None:
+            if pub._muted != muted:
+                pub._muted = muted
+                self._emit(TrackMuted(part, pub, muted))
+            return
+        # Only the server reports own tracks, and only when its own mute
+        # changed; muted is the effective state. So a message while the server
+        # mutes the track is the lift, even with muted true: the server then
+        # still holds the publisher's mute.
+        if not muted or t.server_muted:
+            t.server_muted = False
+            # The server still holds a mute of the publisher's that the program
+            # has lifted since: what the program chose stands.
+            if muted and not t.muted and self._conn is not None:
+                self._conn.send({"type": "mute", "trackSid": pub._sid, "muted": False})
+        else:
+            t.server_muted = True
+        if self._apply_mute(t):
+            self._emit(TrackMuted(part, pub, pub._muted))
 
     def _on_paused(self, peer: Peer, m: JSON) -> None:
         paused = m["type"] == "subscriptionPaused"
@@ -1108,10 +1178,24 @@ class Room:
     def _on_moderation(self, peer: Peer, m: JSON) -> None:
         part, pub = self._find(m)
         state = text(m, "state")
-        if part is not None and pub is not None and state in ("flagged", "clear"):
+        if part is None or pub is None:
+            return
+        if state in ("flagged", "clear"):
             action = parse_action(m, "action")
             pub._mod = Moderation(state, action if state == "flagged" else "")
             self._emit(ModerationChanged(part, pub, state, text(m, "category"), action, text(m, "incidentId")))
+        elif state == "paused":
+            # Not analysed: nothing to conceal here. With fail mode "open" the
+            # video flows on; with "closed" the server holds it back.
+            pause = parse_pause(m)
+            pub._mod = Moderation(state, pause=pause)
+            self._emit(ModerationChanged(part, pub, state, "", "", "", pause.reason, pause.resumes_at))
+        elif state == "resumed":
+            # A track that was flagged when the pause began stays flagged
+            # until a verdict clears it.
+            if pub._mod.state != "flagged":
+                pub._mod = Moderation("clear")
+            self._emit(ModerationChanged(part, pub, state, "", "", ""))
 
     def _on_moderation_status(self, peer: Peer, m: JSON) -> None:
         self._mod_status = parse_status(m)
@@ -1128,7 +1212,10 @@ class Room:
     def _on_track_status(self, peer: Peer, m: JSON) -> None:
         part, pub = self._find(m)
         state = text(m, "moderation")
-        if part is None or pub is None or pub._kind != "video" or state not in ("unavailable", "clear", "flagged"):
+        # "off": a change of the project's settings; the track is not moderated any more.
+        if part is None or pub is None or pub._kind != "video":
+            return
+        if state not in ("unavailable", "clear", "flagged", "off"):
             return
         if state == "unavailable":
             pub._mod = Moderation(state, reason=text(m, "reason"), fail_mode=parse_fail_mode(m, "failMode"))
@@ -1141,9 +1228,9 @@ class Room:
         if pending is not None:
             t, previous = pending
             if t in self._locals and t.muted != previous:
-                self._set_local_muted(t, previous)
-                if t.pub is not None:
-                    self._emit(TrackMuted(self._local, t.pub, previous))
+                t.muted = previous
+                if self._apply_mute(t) and t.pub is not None:
+                    self._emit(TrackMuted(self._local, t.pub, t.pub._muted))
         elif not m.get("fatal") and not self._note_pushback(m):
             log.info("server error: %s", text(m, "code"))
 

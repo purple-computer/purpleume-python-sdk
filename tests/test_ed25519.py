@@ -1,4 +1,5 @@
-"""The pure-Python Ed25519 against the test vectors of RFC 8032, section 7.1."""
+"""Ed25519 against the test vectors of RFC 8032, section 7.1: the pure-Python
+way and, when installed, the ``cryptography`` one."""
 
 from __future__ import annotations
 
@@ -43,6 +44,21 @@ def test_rfc8032_vectors(seed: str, pub: str, msg: str, sig: str) -> None:
     assert _ed25519.public_key(s).hex() == pub
     assert _ed25519.sign(s, m).hex() == sig
     assert _ed25519.verify(bytes.fromhex(pub), m, bytes.fromhex(sig))
+    # The pure-Python way (the ladder) gives the same bytes as whatever sign() used.
+    assert _ed25519._pure_public_key(s).hex() == pub
+    assert _ed25519._pure_sign(s, m).hex() == sig
+
+
+def test_without_cryptography(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_ed25519, "_crypto", None)
+    seed, pub, msg, sig = RFC8032[1]
+    assert _ed25519.public_key(bytes.fromhex(seed)).hex() == pub
+    assert _ed25519.sign(bytes.fromhex(seed), bytes.fromhex(msg)).hex() == sig
+
+
+def test_ladder_matches_double_and_add() -> None:
+    for k in (0, 1, 2, 3, 2**254 + 12345, _ed25519._L - 1, 2**255 - 1):
+        assert _ed25519._compress(_ed25519._mul_secret(k, _ed25519._G)) == _ed25519._compress(_ed25519._mul(k, _ed25519._G))
 
 
 def test_verify_rejects_tampering() -> None:
@@ -65,3 +81,5 @@ def test_seed_must_be_32_bytes() -> None:
     for bad in (b"", bytes(31), bytes(33)):
         with pytest.raises(ValueError):
             _ed25519.sign(bad, b"m")
+        with pytest.raises(ValueError):
+            _ed25519.public_key(bad)

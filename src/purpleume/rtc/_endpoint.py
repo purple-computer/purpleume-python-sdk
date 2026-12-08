@@ -7,12 +7,13 @@ import logging
 import re
 import statistics
 import time
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from .._core import _is_loopback
 from .._version import __version__
 from ..errors import ValidationError
 from ..token import decode_token
@@ -33,6 +34,7 @@ _REGION = re.compile(r"[a-z]{3}[0-9]?|global")
 class Claims:
     region: str
     exp: float
+    room: str = ""
 
     @property
     def expired(self) -> bool:
@@ -46,30 +48,39 @@ def read_claims(token: str) -> Claims:
         claims = decode_token(token).claims
     except ValidationError as e:
         raise RTCError("invalid_token", "the connection token cannot be read: " + e.message) from None
-    region, exp = claims.get("region"), claims.get("exp")
+    region, exp, room = claims.get("region"), claims.get("exp"), claims.get("room")
     if not isinstance(region, str) or not _REGION.fullmatch(region):
         raise RTCError("invalid_token", "the connection token carries no region")
-    return Claims(region, float(exp) if isinstance(exp, (int, float)) else 0.0)
+    return Claims(region, float(exp) if isinstance(exp, (int, float)) else 0.0, room if isinstance(room, str) else "")
 
 
 @dataclass(frozen=True)
 class Endpoint:
     """A server to connect to: an edge normally, a core when no edge can be
-    used, the region's own URL as the last resort."""
+    used, the region's own URL as the last resort. ``id`` and ``pop`` (the
+    edge's location) are known for edges only and play no part in equality."""
 
     url: str
     core: bool = False
+    id: str = field(default="", compare=False)
+    pop: str = field(default="", compare=False)
 
 
 def signaling_url(url: str) -> str:
-    """A server address in the form that is dialled (wss://host/rtc?v=1)."""
+    """A server address in the form that is dialled (wss://host/rtc?v=1).
+
+    Plain ws:// (or http://) is accepted for a loopback host only: the join
+    message carries the token. The REST client draws the same line."""
     try:
         u = urlsplit(url)
+        host = u.hostname or ""
     except ValueError:
-        u = urlsplit("")
+        u, host = urlsplit(""), ""
     scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(u.scheme)
     if not scheme or not u.netloc:
         raise RTCError("invalid_request", "the server URL must start with wss:// or https://")
+    if scheme == "ws" and not _is_loopback(host):
+        raise RTCError("invalid_request", "the server URL must use wss:// (ws:// is accepted for loopback hosts only)")
     query = dict(parse_qsl(u.query))
     query["v"] = "1"
     return urlunsplit((scheme, u.netloc, u.path if u.path not in ("", "/") else "/rtc", urlencode(query), ""))
@@ -83,10 +94,11 @@ def data_url(signaling: str) -> str:
 
 
 async def choose_endpoints(
-    region: str, url: Optional[str], api_url: str, edges: bool, exclude: str = ""
+    region: str, url: Optional[str], api_url: str, edges: bool, exclude: str = "", room: str = ""
 ) -> List[Endpoint]:
     """Where to connect, best first, always ending with the region's URL.
-    Whatever goes wrong here ends there too, within the budget."""
+    Whatever goes wrong here ends there too, within the budget. ``room`` (the
+    token's room) places the room on one edge of a location (see rank)."""
     if url:
         return [Endpoint(signaling_url(url))]
     home = "wss://%s.rtc.purpleume.com/rtc?v=1" % region
@@ -126,18 +138,66 @@ async def choose_endpoints(
 
         wanted = [(e, p) for e, p in candidates if e.url not in (exclude, home)]
         await asyncio.gather(*(measure(e, p) for e, p in wanted))
-    return rank(measured) + [Endpoint(home)]
+    return rank(measured, room) + [Endpoint(home)]
 
 
-def rank(measured: List[Tuple[Endpoint, float, float]]) -> List[Endpoint]:
-    """Edges by score, overloaded ones only when there is nothing else, then
-    cores by round-trip time."""
+def rank(measured: List[Tuple[Endpoint, float, float]], room: str = "") -> List[Endpoint]:
+    """Edges by location and the room's place in it (rank_edges), overloaded
+    ones only when there is nothing else, then cores by round-trip time."""
     edges = [m for m in measured if not m[0].core]
     edges = [m for m in edges if m[2] < _OVERLOADED] or edges
     cores = [m for m in measured if m[0].core]
-    edges.sort(key=lambda m: m[1] + m[2] * _LOAD_WEIGHT)
     cores.sort(key=lambda m: m[1])
-    return [m[0] for m in edges + cores]
+    placed = [(m[0].id, m[0].pop, m[1] + m[2] * _LOAD_WEIGHT) for m in edges]
+    return [edges[i][0] for i in rank_edges(placed, room)] + [m[0] for m in cores]
+
+
+# Room placement inside a location.
+#
+# A location (pop) may hold several edges with the same round-trip time. Left
+# to RTT and load, the participants of one room would spread over them and the
+# edges would have to relay the room to each other. Instead every client
+# orders the edges of one location by the same rendezvous weight of the room
+# name, so the participants of a room meet on one edge, and the rooms of a
+# location spread over its edges. Every SDK computes the same weight:
+# tests/data/edge_placement_vectors.json is a copy of the vectors of sdk/go.
+
+_M32 = 0xFFFFFFFF
+
+
+def placement_weight(room: str, edge_id: str) -> int:
+    """The rendezvous weight of an edge for a room: FNV-1a (32 bits) over the
+    UTF-8 bytes of room, a line feed and edge_id, then the MurmurHash3
+    finaliser."""
+    h = 0x811C9DC5
+    for b in room.encode("utf-8") + b"\n" + edge_id.encode("utf-8"):
+        h = ((h ^ b) * 0x01000193) & _M32
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & _M32
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & _M32
+    h ^= h >> 16
+    return h
+
+
+def rank_edges(edges: Sequence[Tuple[str, str, float]], room: str) -> List[int]:
+    """Orders edges that answered, given as (id, pop, score) with the lower
+    score better: locations by their best score, and inside a location the
+    edges by their weight for room (highest first, then by id), or by score
+    when room is empty. An edge without a pop is a location of its own.
+    Returns indexes into edges."""
+    groups: Dict[object, List[int]] = {}
+    for i, (_, pop, _) in enumerate(edges):
+        groups.setdefault(pop if pop else (i,), []).append(i)
+    ordered = sorted(groups.values(), key=lambda g: min(edges[i][2] for i in g))  # stable
+    out: List[int] = []
+    for members in ordered:
+        if room:
+            members.sort(key=lambda i: (-placement_weight(room, edges[i][0]), edges[i][0]))
+        else:
+            members.sort(key=lambda i: edges[i][2])
+        out.extend(members)
+    return out
 
 
 def _candidates(body: JSON, region: str) -> Tuple[List[Tuple[Endpoint, str]], str]:
@@ -159,7 +219,10 @@ def _candidates(body: JSON, region: str) -> Tuple[List[Tuple[Endpoint, str]], st
         ):
             for n in objs(r, key):
                 if text(n, "rtcUrl") and text(n, "pingUrl") and text(n, "status") in statuses:
-                    out.append((Endpoint(signaling_url(text(n, "rtcUrl")), core), text(n, "pingUrl")))
+                    # An edge's pop is its location; a list without one (an
+                    # older server) makes every edge a location of its own.
+                    ident, pop = ("", "") if core else (text(n, "id"), text(n, "pop"))
+                    out.append((Endpoint(signaling_url(text(n, "rtcUrl")), core, ident, pop), text(n, "pingUrl")))
     return out, home
 
 

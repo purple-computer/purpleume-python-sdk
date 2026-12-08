@@ -185,7 +185,8 @@ def get_room(room: str, *, region: Optional[str] = None) -> Op[m.Room]:
 
 def close_room(room: str, *, region: Optional[str] = None) -> Op[None]:
     return Op(
-        Request("DELETE", _room_path(room), query=_query(("region", _region(region))), retry_safe=True), _none
+        Request("DELETE", _room_path(room), query=_query(("region", _region(region))), retry_safe=True, gone_is_done=True),
+        _none,
     )
 
 
@@ -228,8 +229,11 @@ def _participant_path(room: str, identity: str) -> str:
 
 
 def remove_participant(room: str, identity: str, *, ban: bool = False, region: Optional[str] = None) -> Op[None]:
-    q = _query(("region", _region(region)), ("ban", "true" if _bool(ban, "ban") else None))
-    return Op(Request("DELETE", _participant_path(room, identity), query=q, retry_safe=True), _none)
+    banned = _bool(ban, "ban")
+    q = _query(("region", _region(region)), ("ban", "true" if banned else None))
+    # A 404 after an uncertain try means it did the kick, but not that a ban was
+    # written: with ban=True the 404 is reported as it is.
+    return Op(Request("DELETE", _participant_path(room, identity), query=q, retry_safe=True, gone_is_done=not banned), _none)
 
 
 def mute_participant(
@@ -353,7 +357,7 @@ def update_webhook(
 
 
 def delete_webhook(webhook_id: str) -> Op[None]:
-    return Op(Request("DELETE", _webhook_path(webhook_id), retry_safe=True), _none)
+    return Op(Request("DELETE", _webhook_path(webhook_id), retry_safe=True, gone_is_done=True), _none)
 
 
 def rotate_webhook_secret(webhook_id: str) -> Op[m.WebhookEndpointWithSecret]:

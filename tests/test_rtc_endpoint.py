@@ -6,14 +6,14 @@ import asyncio
 import base64
 import json
 import time
-from typing import Any, Dict, List
+from typing import Any, Callable, Coroutine, Dict, List, Tuple
 
 import pytest
 
 pytest.importorskip("aiortc")
 pytest.importorskip("websockets")
 
-from conftest import SECRET, Stub
+from conftest import SECRET, Stub, load
 
 from purpleume import create_token, rtc
 from purpleume.rtc import _endpoint, _room, _signal
@@ -25,7 +25,10 @@ def test_urls() -> None:
     assert f("https://x.example") == "wss://x.example/rtc?v=1"
     assert f("http://127.0.0.1:80/") == "ws://127.0.0.1:80/rtc?v=1"
     assert f("wss://x.example/a/rtc?k=2") == "wss://x.example/a/rtc?k=2&v=1"
-    for bad in ("", "x.example", "ftp://x.example", "wss://", "wss://[::1"):
+    assert f("ws://localhost:8081/rtc") == "ws://localhost:8081/rtc?v=1"
+    assert f("ws://[::1]:8081") == "ws://[::1]:8081/rtc?v=1"
+    # Plain ws:// to anything but loopback would send the token in the clear.
+    for bad in ("", "x.example", "ftp://x.example", "wss://", "wss://[::1", "ws://x.example/rtc", "http://192.0.2.1:8081", "ws://localhost.example"):
         with pytest.raises(rtc.RTCError) as e:
             f(bad)
         assert e.value.code == "invalid_request"
@@ -37,6 +40,7 @@ def test_claims() -> None:
     token = create_token(SECRET, room="r", identity="i", region="sjc", ttl=60)
     claims = _endpoint.read_claims(token)
     assert claims.region == "sjc" and not claims.expired and abs(claims.exp - time.time() - 60) < 5
+    assert claims.room == "r"
     body = base64.urlsafe_b64encode(json.dumps({"region": "../evil"}).encode()).decode().rstrip("=")
     for bad in ("", "secret-text", "a.b.c", token.split(".")[0] + "." + body + "." + token.split(".")[2]):
         with pytest.raises(rtc.RTCError) as e:
@@ -55,6 +59,78 @@ def test_ranking() -> None:
     assert _endpoint.server_load("edge, load;dur=42") == 42.0
     assert _endpoint.server_load("load;desc=x;dur=999") == 100.0
     assert _endpoint.server_load("load;dur=x", 7.0) == 7.0
+
+
+def test_placement_weights() -> None:
+    vectors = load("edge_placement_vectors.json")
+    assert vectors["weights"]
+    for v in vectors["weights"]:
+        assert _endpoint.placement_weight(v["room"], v["edge"]) == v["weight"], (v["room"], v["edge"])
+
+
+def test_placement_orders() -> None:
+    vectors = load("edge_placement_vectors.json")
+    assert vectors["orders"]
+    for v in vectors["orders"]:
+        edges = [(e["id"], e["pop"], float(e["score"])) for e in v["edges"]]
+        got = [edges[i][0] for i in _endpoint.rank_edges(edges, v["room"])]
+        assert got == v["order"], v
+
+
+def test_ranking_places_the_room() -> None:
+    def edge(ident: str, pop: str) -> Endpoint:
+        return Endpoint("wss://%s.example/rtc?v=1" % ident, False, ident, pop)
+
+    nrt1, nrt2, nrt3, sin1, core = edge("nrt1", "nrt"), edge("nrt2", "nrt"), edge("nrt3", "nrt"), edge("sin1", "sin"), Endpoint("c", True)
+    measured = [(sin1, 0.070, 0.0), (nrt1, 0.012, 0.0), (nrt2, 0.011, 0.0), (nrt3, 0.030, 0.0), (core, 0.001, 0.0)]
+    # Without a room: by score, the location of the best edge first.
+    assert _endpoint.rank(measured) == [nrt2, nrt1, nrt3, sin1, core]
+    # With one: every client puts the same edge of the location first (the vectors' "team-standup").
+    assert _endpoint.rank(measured, "team-standup") == [nrt3, nrt1, nrt2, sin1, core]
+    assert _endpoint.rank(list(reversed(measured)), "team-standup") == [nrt3, nrt1, nrt2, sin1, core]
+    # An overloaded edge is left out of its location while others answer.
+    assert _endpoint.rank([(nrt3, 0.030, 95.0)] + measured[1:3], "team-standup") == [nrt1, nrt2]
+    # Load counts in the score that orders the locations.
+    assert _endpoint.rank([(nrt1, 0.012, 80.0), (sin1, 0.040, 0.0)], "team-standup") == [sin1, nrt1]
+    # Edges without a pop (an older server) are each a location of their own.
+    a, b = edge("nrt1", ""), edge("nrt2", "")
+    assert _endpoint.rank([(a, 0.012, 0.0), (b, 0.011, 0.0)], "team-standup") == [b, a]
+
+
+def test_the_list_carries_id_and_pop() -> None:
+    body = {
+        "data": [
+            {
+                "id": "global",
+                "rtcUrl": "wss://home.example",
+                "edges": [
+                    {"id": "nrt1", "pop": "nrt", "rtcUrl": "wss://nrt1.example", "pingUrl": "https://nrt1.example/ping"},
+                    {"id": "sin1", "rtcUrl": "wss://sin1.example", "pingUrl": "https://sin1.example/ping"},
+                ],
+                "cores": [{"id": "sjc", "pop": "sjc", "rtcUrl": "wss://core.example", "pingUrl": "https://core.example/ping"}],
+            }
+        ]
+    }
+    cands, _ = _endpoint._candidates(body, "global")
+    assert [(e.id, e.pop, e.core) for e, _ in cands] == [("nrt1", "nrt", False), ("sin1", "", False), ("", "", True)]
+
+
+def test_choosing_places_the_room(stub: Stub) -> None:
+    edges = [
+        {"id": i, "pop": "nrt", "rtcUrl": "wss://%s.example" % i, "pingUrl": stub.url + "/" + i, "status": "available"}
+        for i in ("nrt1", "nrt2", "nrt3")
+    ]
+    region = {"id": "global", "rtcUrl": "wss://home.example", "edges": edges}
+    stub.routes["/v1/regions"] = (200, {}, json.dumps({"data": [region]}).encode())
+    for i in ("nrt1", "nrt2", "nrt3"):
+        stub.routes["/" + i] = (200, {}, b"")
+
+    async def choose(room: str) -> List[str]:
+        got = await _endpoint.choose_endpoints("global", None, stub.url, True, room=room)
+        return [e.url.split("/")[2] for e in got]
+
+    assert asyncio.run(choose("team-standup")) == ["nrt3.example", "nrt1.example", "nrt2.example", "home.example"]
+    assert asyncio.run(choose("lobby")) == ["nrt1.example", "nrt2.example", "nrt3.example", "home.example"]
 
 
 def test_choosing(stub: Stub) -> None:
@@ -87,7 +163,7 @@ def test_choosing(stub: Stub) -> None:
 
 
 def test_an_sjc_token_uses_the_global_entry() -> None:
-    # "sjc" is the old name of "global": a list without "sjc" gives the entry of "global" (O3 S-15).
+    # "sjc" is the old name of "global": a list without "sjc" gives the entry of "global".
     def entry(rid: str) -> Dict[str, Any]:
         return {
             "id": rid,
@@ -217,3 +293,249 @@ def _peer_refused(rejection: Dict[str, Any]) -> rtc.RTCError:
     from purpleume.rtc._peer import refused
 
     return refused(rejection, "publishing the camera", "publish_tracks")
+
+
+def test_a_retryable_close_after_kicked_ends_the_room() -> None:
+    cases = {
+        "kicked": "kicked",
+        "banned": "kicked",
+        "moderation": "kicked",
+        "new_reason": "kicked",
+        "room_closed": "room_closed",
+        "replaced": "replaced",
+        "account_suspended": "forbidden",
+        "free_allowance_exhausted": "forbidden",
+        "spending_limit": "forbidden",
+    }
+    for reason, want in cases.items():
+        for code in (_signal.ABNORMAL, 1001, 4408, 4002):
+            e = _room.classify(_signal.CloseInfo(code, kicked={"type": "kicked", "reason": reason, "message": "bye"}))
+            assert (e.kind, e.reason) == ("final", want), (reason, code)
+            assert e.error is not None and (e.error.code, e.error.reason) == ("forbidden", reason)
+    assert _room.classify(_signal.CloseInfo(_signal.ABNORMAL)).kind == "resume"
+
+
+class _Sent:
+    def __init__(self) -> None:
+        self.sent: List[Dict[str, Any]] = []
+
+    def send(self, m: Dict[str, Any]) -> int:
+        self.sent.append(m)
+        return len(self.sent)
+
+
+def _mute_room(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from purpleume.rtc._peer import LocalTrack
+    from purpleume.rtc._types import ModerationStatus, Participant
+
+    room = _room.Room.__new__(_room.Room)
+    room._pending_mutes, room._parts, room._subs = {}, [], []
+    room._local = Participant("PA_L", "me", True)
+    room._mod_status = ModerationStatus()
+    room._conn = conn = _Sent()  # type: ignore[assignment]
+    room._peer = None
+    events: List[Any] = []
+    monkeypatch.setattr(room, "_emit", events.append)
+    audio = rtc.AudioSource()
+    audio._in_use = True
+    t = LocalTrack(audio, "microphone")
+    room._locals = [t]
+    room._establish(conn, t, "TR_1")  # type: ignore[arg-type]
+    return room, audio, t, conn, events
+
+
+def _in_loop(test: Callable[..., Coroutine[Any, Any, None]]) -> Callable[..., None]:
+    def run(monkeypatch: pytest.MonkeyPatch) -> None:
+        asyncio.run(test(monkeypatch))
+
+    run.__name__ = test.__name__
+    return run
+
+
+def _server_mute(room: Any, muted: bool) -> None:
+    room._on_track_muted(None, {"type": "trackMuted", "participantSid": "PA_L", "trackSid": "TR_1", "muted": muted})
+
+
+def _state(pub: Any) -> Tuple[bool, bool, bool]:
+    return (pub.muted, pub.muted_by_publisher, pub.muted_by_server)
+
+
+@_in_loop
+async def test_the_server_mute_is_kept_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    room, audio, t, conn, events = _mute_room(monkeypatch)
+    pub = t.pub
+    _server_mute(room, True)
+    assert _state(pub) == (True, False, True)
+    # Unmuting while the server mutes is refused and changes nothing.
+    with pytest.raises(rtc.RTCError) as x:
+        room.set_muted(audio, False)
+    assert x.value.code == "forbidden" and conn.sent == [] and _state(pub) == (True, False, True)
+    # Muting is said even while the server mutes: the server keeps it.
+    room.set_muted(audio, True)
+    assert conn.sent == [{"type": "mute", "trackSid": "TR_1", "muted": True}]
+    assert _state(pub) == (True, True, True)
+    # The server lifts its mute; it still holds ours.
+    _server_mute(room, True)
+    assert _state(pub) == (True, True, False) and audio._muted
+    room.set_muted(audio, False)
+    assert _state(pub) == (False, False, False) and not audio._muted
+    assert events == [rtc.TrackMuted(room._local, pub, True), rtc.TrackMuted(room._local, pub, True)]
+
+
+@_in_loop
+async def test_a_lift_keeps_an_own_unmute(monkeypatch: pytest.MonkeyPatch) -> None:
+    room, audio, t, conn, _ = _mute_room(monkeypatch)
+    _server_mute(room, True)
+    _server_mute(room, True)  # the lift; the server still holds a mute of the publisher's
+    assert _state(t.pub) == (False, False, False) and not audio._muted
+    assert conn.sent == [{"type": "mute", "trackSid": "TR_1", "muted": False}]
+
+
+@_in_loop
+async def test_the_server_mute_across_reconnects(monkeypatch: pytest.MonkeyPatch) -> None:
+    room, audio, t, conn, _ = _mute_room(monkeypatch)
+    room._reconcile_local(conn, {"sid": "TR_1", "muted": True, "mutedBy": "server"})
+    assert _state(t.pub) == (True, False, True) and conn.sent == []
+    room._reconcile_local(conn, {"sid": "TR_1", "muted": False})
+    assert _state(t.pub) == (False, False, False)
+    # A new session: the server's mute was about the old track and does not become the publisher's.
+    _server_mute(room, True)
+    room._drop_server_mutes()
+    room._establish(conn, t, "TR_2")
+    assert _state(t.pub) == (False, False, False) and not audio._muted
+
+
+@_in_loop
+async def test_moderation_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import Moderation, Participant, Publication
+
+    room, _, _, _, events = _mute_room(monkeypatch)
+    part = Participant("PA_R", "them", False)
+    room._parts = [part]
+    pub = Publication(room, part, "TR_V", "video", "camera")
+    pub._mod = Moderation("flagged", "blur")
+    part._pubs.append(pub)
+    assert pub.concealed
+    off = {"participantSid": "PA_R", "trackSid": "TR_V", "moderation": "off", "failMode": "open"}
+    room._on_track_status(None, {"type": "trackModerationStatus", **off})
+    assert pub.moderation == Moderation("off") and not pub.concealed
+    room._on_moderation_status(None, {"type": "moderationStatus", "available": False, "failMode": "closed"})
+    assert pub.moderation.state == "off"
+    changed = [e for e in events if isinstance(e, rtc.TrackModerationChanged)]
+    assert changed == [rtc.TrackModerationChanged(part, pub, Moderation("off"))]
+
+
+def _mod_room(monkeypatch: pytest.MonkeyPatch, track: Dict[str, Any]) -> Any:
+    """_mute_room with another participant, PA_R, who publishes the camera TR_V as described by track."""
+    from purpleume.rtc._types import Participant, Permissions
+
+    room, _, _, _, events = _mute_room(monkeypatch)
+    room._subscribe_mode, room._perms = "none", Permissions()
+    part = Participant("PA_R", "them", False)
+    room._parts = [part]
+    room._add_publication(part, {"sid": "TR_V", "kind": "video", "source": "camera", **track}, {})
+    events.clear()
+    return room, part, part._find("TR_V"), events
+
+
+def _moderation(room: Any, **m: Any) -> None:
+    room._on_moderation(None, {"type": "moderation", "participantSid": "PA_R", "trackSid": "TR_V", **m})
+
+
+_RESUMES_AT = "2027-01-07T00:00:00Z"
+
+
+def _at() -> Any:
+    import datetime as dt
+
+    return dt.datetime(2027, 1, 7, tzinfo=dt.timezone.utc)
+
+
+@_in_loop
+async def test_moderation_paused_and_resumed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import Moderation, ModerationPause
+
+    room, part, pub, events = _mod_room(monkeypatch, {"moderation": "clear"})
+    _moderation(room, state="paused", reason="quota", resumesAt=_RESUMES_AT)
+    pause = ModerationPause("quota", _at())
+    assert pub.moderation == Moderation("paused", pause=pause)
+    assert pub.moderation_pause == pause
+    assert not pub.concealed
+    # Fail mode closed does not apply to a paused track: its video flows.
+    room._mod_status = rtc.ModerationStatus(True, "closed")
+    assert not pub.concealed
+    _moderation(room, state="resumed")
+    assert pub.moderation == Moderation("clear") and pub.moderation_pause is None
+    assert events == [
+        rtc.ModerationChanged(part, pub, "paused", "", "", "", "quota", _at()),
+        rtc.ModerationChanged(part, pub, "resumed", "", "", ""),
+    ]
+    assert events[1].reason is None and events[1].resumes_at is None
+
+
+@_in_loop
+async def test_moderation_paused_unknown_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import ModerationPause
+
+    room, part, pub, events = _mod_room(monkeypatch, {"moderation": "clear"})
+    _moderation(room, state="paused", reason="something_new")
+    assert pub.moderation.state == "paused" and pub.moderation_pause == ModerationPause("something_new", None)
+    assert events == [rtc.ModerationChanged(part, pub, "paused", "", "", "", "something_new", None)]
+
+
+@_in_loop
+async def test_moderation_paused_in_track_objects(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import ModerationPause
+
+    room, part, pub, events = _mod_room(monkeypatch, {"moderation": "paused", "moderationPause": {"reason": "review"}})
+    assert pub.moderation.state == "paused" and pub.moderation_pause == ModerationPause("review", None)
+    assert not pub.concealed
+    track: Dict[str, Any] = {"sid": "TR_S", "kind": "video", "source": "screen", "moderation": "paused"}
+    track["moderationPause"] = {"reason": "quota", "resumesAt": _RESUMES_AT}
+    room._on_track_published(None, {"type": "trackPublished", "participantSid": "PA_R", "track": track})
+    screen = part._find("TR_S")
+    assert screen is not None and screen.moderation.state == "paused" and not screen.concealed
+    assert screen.moderation_pause == ModerationPause("quota", _at())
+    assert not [e for e in events if isinstance(e, rtc.ModerationChanged)]
+
+
+@_in_loop
+async def test_moderation_status_leaves_a_paused_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    room, part, pub, _ = _mod_room(monkeypatch, {"moderation": "paused", "moderationPause": {"reason": "quota"}})
+    room._on_moderation_status(None, {"type": "moderationStatus", "available": False, "failMode": "closed"})
+    assert pub.moderation.state == "paused" and pub.moderation_pause is not None and not pub.concealed
+    room._on_moderation_status(None, {"type": "moderationStatus", "available": True, "failMode": "closed"})
+    assert pub.moderation.state == "paused" and pub.moderation_pause is not None
+    # trackModerationStatus replaces the pause.
+    status = {"participantSid": "PA_R", "trackSid": "TR_V", "moderation": "unavailable", "reason": "codec", "failMode": "open"}
+    room._on_track_status(None, {"type": "trackModerationStatus", **status})
+    assert pub.moderation.state == "unavailable" and pub.moderation_pause is None and pub.moderation.reason == "codec"
+
+
+@_in_loop
+async def test_moderation_paused_clears_the_fail_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import Moderation, ModerationPause
+
+    room, part, pub, _ = _mod_room(monkeypatch, {"moderation": "clear"})
+    status = {"participantSid": "PA_R", "trackSid": "TR_V", "moderation": "unavailable", "reason": "codec", "failMode": "closed"}
+    room._on_track_status(None, {"type": "trackModerationStatus", **status})
+    assert pub.concealed
+    _moderation(room, state="paused", reason="quota")
+    assert pub.moderation == Moderation("paused", pause=ModerationPause("quota")) and not pub.concealed
+
+
+@_in_loop
+async def test_moderation_states_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    from purpleume.rtc._types import Moderation
+
+    room, part, pub, events = _mod_room(monkeypatch, {"moderation": "clear"})
+    _moderation(room, state="someday")
+    assert pub.moderation == Moderation("clear") and events == []
+    _moderation(room, state="flagged", category="violence", action="blur", incidentId="in_1")
+    assert pub.moderation == Moderation("flagged", "blur") and pub.concealed
+    _moderation(room, state="clear")
+    assert pub.moderation == Moderation("clear")
+    assert events == [
+        rtc.ModerationChanged(part, pub, "flagged", "violence", "blur", "in_1"),
+        rtc.ModerationChanged(part, pub, "clear", "", "notify", ""),
+    ]

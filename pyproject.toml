@@ -36,6 +36,8 @@ dependencies = []
 
 [project.optional-dependencies]
 async = ["httpx>=0.24,<1"]
+# Signs tokens with OpenSSL (constant time) instead of the pure-Python Ed25519.
+crypto = ["cryptography>=42"]
 # purpleume.rtc, for Python 3.11 and later (which aiortc needs). It reaches into
 # private parts of aiortc and aioice: the ranges have to match SUPPORTED in
 # src/purpleume/rtc/_aiortc.py. The lowest av and websockets are tested ones.

@@ -8,7 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from types import TracebackType
-from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Type, TypeVar
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Set, Type, TypeVar
 
 from . import _ops as ops
 from . import models as m
@@ -28,24 +28,57 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _read_capped(status: int, headers: Any, stream: Any) -> Response:
-    """The response, reading at most :data:`MAX_RESPONSE_BYTES` of the body."""
-    body = stream.read(MAX_RESPONSE_BYTES + 1)
+def _socket_of(stream: Any) -> Any:
+    """The socket under an HTTP response (or an HTTPError wrapping one), or None."""
+    obj = stream
+    for _ in range(4):
+        sock = getattr(getattr(obj, "raw", None), "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            return sock
+        obj = getattr(obj, "fp", None)
+        if obj is None:
+            break
+    return None
+
+
+def _read_capped(status: int, headers: Any, stream: Any, deadline: Optional[float] = None) -> Response:
+    """The response, reading at most :data:`MAX_RESPONSE_BYTES` of the body,
+    and raising :class:`TimeoutError` when it is not all there by ``deadline``
+    (``time.monotonic()``)."""
     lowered = {k.lower(): v for k, v in headers.items()}
-    if len(body) > MAX_RESPONSE_BYTES:
-        return Response(status, lowered, b"", too_large=True)
-    return Response(status, lowered, body)
+    read = getattr(stream, "read1", None) or stream.read  # read1: whatever has arrived, one recv
+    sock = _socket_of(stream) if deadline is not None else None
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("the response took longer than the timeout")
+            if sock is not None:
+                try:
+                    sock.settimeout(remaining)
+                except OSError:  # already closed by http.client (Connection: close); reads still end
+                    sock = None
+        chunk = read(min(1 << 16, MAX_RESPONSE_BYTES + 1 - total))
+        if not chunk:
+            return Response(status, lowered, b"".join(chunks))
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            return Response(status, lowered, b"", too_large=True)
+        chunks.append(chunk)
 
 
 def _urllib_send(prepared: Prepared, timeout: float, opener: urllib.request.OpenerDirector) -> Response:
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(prepared.url, data=prepared.body, headers=prepared.headers, method=prepared.method)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return _read_capped(resp.status, resp.headers, resp)
+            return _read_capped(resp.status, resp.headers, resp, deadline)
     except urllib.error.HTTPError as e:
         # A non-2xx answer is still a response; the core maps it to an exception.
         with e:
-            return _read_capped(e.code, e.headers, e)
+            return _read_capped(e.code, e.headers, e, deadline)
 
 
 # What a failed send can raise: URLError and timeouts are OSErrors.
@@ -61,10 +94,10 @@ class Client:
 
     ``base_url`` must be https; plain ``http://`` is accepted for loopback
     hosts only, unless ``allow_insecure_http=True``.
-    ``timeout`` is in seconds and applies to each socket operation of an
-    attempt (connecting, and each read of the response), not to the attempt
-    as a whole: a server that keeps sending slowly can make one attempt last
-    longer. (The Go and Node SDKs limit the whole attempt.) Failed calls are retried up to
+    ``timeout`` is in seconds and limits each attempt, as in the Go and Node
+    SDKs: once it has passed since the request was sent, the response is not
+    read further and the attempt fails as timed out. (Connecting, the headers
+    and each read also use it as a socket timeout.) Failed calls are retried up to
     ``max_retries`` (0 to 10) times: a 429 always (waiting as ``Retry-After`` says),
     a 5xx or a network failure only for calls that are safe to repeat.
     ``sleep``, ``clock`` and ``rand`` exist so tests can control time.
@@ -134,6 +167,7 @@ class Client:
         core = self._core
         prepared = core.prepare(op.request)
         attempt = 0
+        uncertain = False  # an earlier try may have been applied
         while True:
             try:
                 response = _urllib_send(prepared, core.timeout, self._opener)
@@ -141,11 +175,15 @@ class Client:
                 delay = core.delay_after_failure(op.request, attempt)
                 if delay is None:
                     raise core.connection_error(op.request.method, e) from e
+                uncertain = True
             else:
+                if core.done_if_gone(op.request, uncertain, response):
+                    return op.parse(None)
                 # A body too large to read is final: the same request gets the same answer.
                 delay = None if response.too_large else core.delay_after_response(op.request, attempt, response)
                 if delay is None:
                     return op.parse(core.decode(response))
+                uncertain = uncertain or response.status >= 500
             self._sleep(delay)
             attempt += 1
 
@@ -154,11 +192,13 @@ class Client:
 
         def generate() -> Iterator[T]:
             op, cursor = first, None
+            seen: Set[str] = set()  # a cursor that comes back would go round for ever
             while True:
                 page = self._run(op)
                 yield from page.data
-                if not page.next_cursor or page.next_cursor == cursor:
+                if not page.next_cursor or page.next_cursor == cursor or page.next_cursor in seen:
                     return
+                seen.add(page.next_cursor)
                 cursor = page.next_cursor
                 op = make(cursor)
 

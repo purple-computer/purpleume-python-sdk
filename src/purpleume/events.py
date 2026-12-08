@@ -28,6 +28,8 @@ __all__ = [
     "TrackEventData",
     "ModerationFlaggedData",
     "ModerationAvailabilityData",
+    "ModerationPausedData",
+    "ModerationResumedData",
     "FreeTierThresholdData",
     "WebhookTestData",
     "UnknownEventData",
@@ -44,6 +46,8 @@ EVENT_TYPES = (
     "moderation.flagged",
     "moderation.unavailable",
     "moderation.recovered",
+    "moderation.paused",
+    "moderation.resumed",
     "usage.free_tier_threshold",
     "webhook.test",
 )
@@ -90,7 +94,7 @@ class ParticipantEventData:
 
     ``reason`` (``left``, ``kicked``, ``banned``, ``replaced``, ``timeout``,
     ``room_closed``, ``account_suspended``, ``moderation``, ``server_restart``,
-    ``free_allowance_exhausted``; newer servers may send others) and ``duration_seconds`` are present on ``participant.left``.
+    ``free_allowance_exhausted``, ``spending_limit``; newer servers may send others) and ``duration_seconds`` are present on ``participant.left``.
     """
 
     room: RoomRef
@@ -171,6 +175,59 @@ class ModerationAvailabilityData:
 
 
 @dataclass(frozen=True)
+class ModerationPausedData:
+    """``moderation.paused``: the account's moderation stopped. Video keeps
+    flowing and is not analysed.
+
+    ``reason``: ``quota`` (a Free account has used the billing period's free
+    moderation minutes or its free allowance) or ``review`` (its sign-up is
+    being reviewed); newer servers may send others. ``room`` is the room the
+    pause was noticed in, ``None`` for the account as a whole (a pause covers
+    every room of the account). ``resumes_at`` (aware UTC) is when moderation
+    resumes by itself, ``None`` when not known. ``used_minutes`` and
+    ``limit_minutes`` are present when the reason is a limit of minutes.
+    """
+
+    account: str
+    reason: str
+    room: Optional[RoomRef] = None
+    resumes_at: Optional[_dt.datetime] = None
+    used_minutes: Optional[int] = None
+    limit_minutes: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, d: JSON) -> "ModerationPausedData":
+        room = _m._opt_obj(d, "room")
+        return cls(
+            account=_m._str(d, "account"),
+            reason=_m._str(d, "reason"),
+            room=None if room is None else RoomRef.from_dict(room),
+            resumes_at=_m._opt_time(d, "resumesAt"),
+            used_minutes=_m._opt_int(d, "usedMinutes"),
+            limit_minutes=_m._opt_int(d, "limitMinutes"),
+        )
+
+
+@dataclass(frozen=True)
+class ModerationResumedData:
+    """``moderation.resumed``. ``reason`` is the reason of the pause that
+    ended; ``room`` is ``None`` for the account as a whole."""
+
+    account: str
+    reason: str
+    room: Optional[RoomRef] = None
+
+    @classmethod
+    def from_dict(cls, d: JSON) -> "ModerationResumedData":
+        room = _m._opt_obj(d, "room")
+        return cls(
+            account=_m._str(d, "account"),
+            reason=_m._str(d, "reason"),
+            room=None if room is None else RoomRef.from_dict(room),
+        )
+
+
+@dataclass(frozen=True)
 class FreeTierThresholdData:
     """``usage.free_tier_threshold``. ``meter``: ``free_allowance`` (the free
     tier, an amount: ``used`` / ``included`` in micro-dollars and
@@ -229,6 +286,8 @@ EventData = Union[
     TrackEventData,
     ModerationFlaggedData,
     ModerationAvailabilityData,
+    ModerationPausedData,
+    ModerationResumedData,
     FreeTierThresholdData,
     WebhookTestData,
     UnknownEventData,
@@ -244,6 +303,8 @@ _DATA_PARSERS: Dict[str, Callable[[JSON], EventData]] = {
     "moderation.flagged": ModerationFlaggedData.from_dict,
     "moderation.unavailable": ModerationAvailabilityData.from_dict,
     "moderation.recovered": ModerationAvailabilityData.from_dict,
+    "moderation.paused": ModerationPausedData.from_dict,
+    "moderation.resumed": ModerationResumedData.from_dict,
     "usage.free_tier_threshold": FreeTierThresholdData.from_dict,
     "webhook.test": WebhookTestData.from_dict,
 }

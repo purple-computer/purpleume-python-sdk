@@ -11,6 +11,8 @@ from purpleume import (
     FreeTierThresholdData,
     ModerationAvailabilityData,
     ModerationFlaggedData,
+    ModerationPausedData,
+    ModerationResumedData,
     ParticipantEventData,
     RoomEventData,
     TrackEventData,
@@ -106,6 +108,13 @@ def test_tolerance_argument() -> None:
     verify_signature(body, header, SECRET, tolerance=0, now=1300)
     with pytest.raises(WebhookSignatureError):
         verify_signature(body, header, SECRET, tolerance=-1, now=1301)
+    # None is the default too, as in the Node and Go SDKs, not a TypeError.
+    verify_signature(body, header, SECRET, tolerance=None, now=1300)
+    with pytest.raises(WebhookSignatureError):
+        verify_signature(body, header, SECRET, tolerance=None, now=1301)
+    for bad in ("10", True, float("nan")):
+        with pytest.raises(ValidationError):
+            verify_signature(body, header, SECRET, tolerance=bad, now=1000)  # type: ignore[arg-type]
 
 
 def test_rotation_any_v1_matches_and_unknown_keys_are_ignored() -> None:
@@ -198,6 +207,25 @@ def test_verify_webhook_request_finds_the_header_in_any_case() -> None:
     assert e.value.reason == "format"
 
 
+def test_verify_webhook_request_refuses_a_repeated_header() -> None:
+    import email.message
+
+    body = b'{"id":"evt_1","type":"webhook.test","created":1,"region":null,"project":"p","apiVersion":"v","data":{}}'
+    good = sign_webhook(body, SECRET, 1000)
+    # http.server's headers keep every copy; the good signature first does not help.
+    msg = email.message.Message()
+    msg["Purpleume-Signature"] = good
+    msg["purpleume-signature"] = "t=1000,v1=00"
+    for headers in (msg, {"Purpleume-Signature": [good, "t=1000,v1=00"]}, {"Purpleume-Signature": good, "PURPLEUME-SIGNATURE": good}):
+        with pytest.raises(WebhookSignatureError) as e:
+            verify_webhook_request(body, headers, SECRET, now=1000)
+        assert e.value.reason == "format"
+    single = email.message.Message()
+    single["Purpleume-Signature"] = good
+    assert verify_webhook_request(body, single, SECRET, now=1000).id == "evt_1"
+    assert verify_webhook_request(body, {"purpleume-signature": [good]}, SECRET, now=1000).id == "evt_1"
+
+
 def _envelope(type_: str, data: Any, **over: Any) -> Dict[str, Any]:
     d: Dict[str, Any] = {
         "id": "evt_1", "type": type_, "created": 1763164800, "region": "sjc",
@@ -265,6 +293,21 @@ def test_every_event_type_is_typed() -> None:
     for t in ("moderation.unavailable", "moderation.recovered"):
         e = parse_event(_envelope(t, {"failMode": "closed", "affectedRooms": 4}))
         assert e.data == ModerationAvailabilityData(fail_mode="closed", affected_rooms=4)
+
+    paused = {
+        "account": "acct_1", "reason": "quota", "room": {"name": "standup", "sid": "rm_1"},
+        "resumesAt": "2027-01-07T00:00:00Z", "usedMinutes": 60, "limitMinutes": 60,
+    }  # fmt: skip
+    e = parse_event(_envelope("moderation.paused", paused, region=None))
+    assert isinstance(e.data, ModerationPausedData)
+    assert (e.data.account, e.data.reason, e.data.used_minutes, e.data.limit_minutes) == ("acct_1", "quota", 60, 60)
+    assert e.data.room is not None and e.data.room.sid == "rm_1"
+    assert e.data.resumes_at == dt.datetime(2027, 1, 7, tzinfo=dt.timezone.utc)
+    bare = {"account": "acct_1", "reason": "something_new", "room": None, "resumesAt": None}
+    e = parse_event(_envelope("moderation.paused", bare, region=None))
+    assert e.data == ModerationPausedData(account="acct_1", reason="something_new")
+    e = parse_event(_envelope("moderation.resumed", {"account": "acct_1", "reason": "review", "room": None}, region=None))
+    assert e.data == ModerationResumedData(account="acct_1", reason="review", room=None)
 
     e = parse_event(
         _envelope(

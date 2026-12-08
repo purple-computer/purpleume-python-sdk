@@ -21,7 +21,7 @@ pip install "purpleume[rtc]"     # adds purpleume.rtc (uses aiortc and PyAV)
 
 Python 3.9 or later, 3.11 or later for `purpleume.rtc`. Fully typed (`py.typed`).
 
-Preview release (`0.1.0b1`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0b2`) during beta testing: the API can still change between preview versions.
 While only preview versions exist, `pip install purpleume` installs the latest one. The first
 published version already supports the region `global` (the default for locally signed tokens).
 
@@ -78,17 +78,18 @@ from it: `key_material = HMAC-SHA256(secret, "rtc-token-v1")` (`derive_token_key
 32-byte seed `HMAC-SHA256(key_material, "rtc-token-ed25519-v1")`. The key material signs tokens: keep it
 as secret as the API secret. `derive_verify_key` is its deprecated old name (it warns with a
 `DeprecationWarning`) and will be removed in a later version. purpleUMe's media servers hold only the
-public key (`tokens.public_key`, `derive_public_key`), which verifies tokens but cannot create them. The
-SDK has no dependencies: Ed25519 (RFC 8032) is implemented in pure Python in `purpleume._ed25519`
-and checked against the RFC's test vectors.
+public key (`tokens.public_key`, `derive_public_key`), which verifies tokens but cannot create them.
 
-**Rate-limit your token endpoint.** The pure-Python Ed25519 does not run in constant time: how long
-a signature takes depends on secret values. Someone who can call your token endpoint very many times
-and measure each answer closely could, in principle, learn about the signing key from the timings
-(this has not been demonstrated against this SDK). Put the endpoint that mints tokens behind your
-login and a per-user and per-IP rate limit, and do not mint a token for a request that is not
-authenticated. If an endpoint must answer anonymous callers, mint the tokens with the Go or Node SDK
-or `client.tokens.create(...)` (`POST /v1/tokens`) instead, which do not use this code.
+**Install `cryptography` on a server that mints tokens** (`pip install "purpleume[crypto]"`; the
+`rtc` extra brings it too). The SDK then signs with OpenSSL, in constant time. Without it, the SDK
+keeps having no dependencies and signs with its own Ed25519 (RFC 8032) in `purpleume._ed25519`,
+checked against the RFC's test vectors; both give the same bytes. That code walks every bit of the
+secret scalars the same way, but Python's big integers do not run in constant time, so how long a
+signature takes can still depend a little on secret values. Someone who can call your token endpoint
+very many times and measure each answer closely could, in principle, learn about the signing key
+from the timings (this has not been demonstrated against this SDK). Either way, put the endpoint that
+mints tokens behind your login and a per-user and per-IP rate limit, and do not mint a token for a
+request that is not authenticated.
 
 ## Mint a token for WHIP ingest (OBS, GStreamer, FFmpeg)
 
@@ -144,7 +145,7 @@ Every room-addressed call takes `region=`; without it the project's default regi
 | Group | Methods |
 | --- | --- |
 | `client.tokens` | `create` |
-| `client.regions` | `list` (each `Region` has `edges`, which users normally connect through, and `cores`, the sites where rooms live (`global`: Fremont, Amsterdam), a cover the client SDKs connect to only when no edge can be used) |
+| `client.regions` | `list` (each `Region` has `edges`, which users normally connect through (`pop` is an edge's location), and `cores`, the sites where rooms live (`global`: Fremont, Amsterdam), a cover the client SDKs connect to only when no edge can be used) |
 | `client.rooms` | `list` (one page), `list_all` (iterator), `get`, `close`, `send_message(room, payload, topic=None, to=None)` |
 | `client.participants` | `list(room, cursor=, limit=)` (one page), `list_all(room)` (iterator), `remove(room, identity, ban=False)`, `mute(room, identity, muted=True, sources=None)` |
 | `client.usage` | `get(from_date=, to_date=, granularity=, region=)` (`free_tier` is per billing period: `period_start` / `period_end`) |
@@ -223,11 +224,14 @@ A failed call is retried up to `max_retries` times (default 2, so at most 3 atte
 - `webhooks.create`, `rotate_secret`, `test` and `resend_delivery` are **never** retried after a 5xx
   or a network error, because the first attempt may have been applied. If one of them fails that
   way, check the state (`webhooks.list()`) before repeating it.
+- `rooms.close`, `participants.remove` (without `ban`) and `webhooks.delete` return normally when a
+  retry gets `404` after a 5xx or a network error: the first attempt did the work. A `404` at the
+  first attempt, or after a kick with `ban=True` (the ban may not have been written), raises
+  `NotFoundError`.
 
-`Client(..., max_retries=0)` turns retries off (at most 10). `timeout` applies to each socket
-operation of an attempt (connecting, each read), not to the attempt as a whole; to limit a call end
-to end, run it with your own deadline (`asyncio.wait_for` for `AsyncClient`). A response body larger
-than 16 MiB is not read.
+`Client(..., max_retries=0)` turns retries off (at most 10). `timeout` limits each attempt, from
+sending the request to the last byte of the response, as in the Go and Node SDKs. A response body
+larger than 16 MiB is not read.
 Redirects are not followed. `base_url` must be `https://`; plain `http://` is accepted for loopback
 hosts only, unless `allow_insecure_http=True`. The API secret is never logged and does not appear in `repr(client)` or in exception
 messages.
@@ -265,6 +269,8 @@ if event.type == "participant.left" and isinstance(event.data, ParticipantEventD
 | `track.published`, `track.unpublished` | `TrackEventData` (`room`, `participant`, `track`) |
 | `moderation.flagged` | `ModerationFlaggedData` (`incident_id`, `category`, `score`, `action`, ...) |
 | `moderation.unavailable`, `moderation.recovered` | `ModerationAvailabilityData` (`fail_mode`, `affected_rooms`) |
+| `moderation.paused` | `ModerationPausedData` (`account`, `reason` `quota` / `review`, `room`, `resumes_at`, `used_minutes`, `limit_minutes`; no video is analysed; it keeps flowing with fail mode `open`) |
+| `moderation.resumed` | `ModerationResumedData` (`account`, `reason`, `room`) |
 | `usage.free_tier_threshold` | `FreeTierThresholdData` (`meter`, `percent`, `used`, `included`, and the billing period `period_start` / `period_end` as aware UTC datetimes) |
 | `webhook.test` | `WebhookTestData` (`message`) |
 
@@ -383,6 +389,9 @@ asyncio.run(main())
   with `await room.subscribe(publication)`.
 - `get_token` is called when the room has to connect again and the token has expired. Set it for
   programs that stay longer than one token is valid.
+- The room connects through the edge of its region that answers best (round-trip time and load). When
+  a location has several edges, every participant of a room takes the same one, chosen from the
+  room name in the token.
 - The program is an ordinary participant: it is listed, counts towards the limits of the room, is
   billed like any participant, and can be removed with the REST API. Restrict what it can do with the
   grants of its token (a transcriber needs no `publish`).
@@ -405,7 +414,12 @@ The source sends at the speed the sound is played, and silence in between. `push
 than ten seconds are queued (`buffer=`). When you call `clear()`, cancel the task that pushes first;
 the sound stops after about 30 ms plus the delay of the listener's network.
 
-`room.set_muted(audio, True)` mutes it, `room.unpublish(audio)` ends the track.
+`room.set_muted(audio, True)` mutes it, `room.unpublish(audio)` ends the track. When the server mutes
+it (the REST API, for example a host), `publication.muted_by_server` is true and only the server can
+lift it: `set_muted(audio, False)` raises `forbidden` and changes nothing. The program's own mute is
+kept apart (`publication.muted_by_publisher`): muting works while the server mutes the track, and the
+track then stays muted when the server lifts its mute. `publication.muted` is true while either holds.
+A new session does not turn the server's mute into the program's.
 
 ### Listen
 
@@ -456,6 +470,18 @@ async for frame in track.stream():          # track is an rtc.RemoteVideoTrack
 and leave the picture out while it is true.** With the moderation action `blur` the media keeps
 arriving, because viewers blur it on their screens; a recording has no such screen. The events
 `ModerationChanged`, `TrackModerationChanged` and `ModerationStatusChanged` tell why.
+`TrackModerationChanged` with the state `off` says that a change of the project's moderation settings
+no longer moderates the track.
+
+When the account's moderation is paused (`reason` `quota`: a Free account has used the billing
+period's free moderation; `review`: its sign-up is being reviewed), `ModerationChanged` comes with the
+state `paused`, `reason` and `resumes_at` (`None` when not known), and the track's
+`moderation.state` is `paused` with `publication.moderation_pause` set and `concealed` false. No
+video is analysed: with fail mode `open` it keeps flowing, and what to do with it (hold it back from
+public view, show a notice, or let it play) is your choice; with `closed` the server forwards no
+video that has not been analysed. `ModerationChanged` with the
+state `resumed` ends the pause; the track is `clear` again. Tracks of others that are paused when you
+join are `paused` without an event.
 
 ### Interruptions
 
@@ -472,8 +498,10 @@ Errors are `rtc.RTCError`, a `PurpleumeError` with `code`: `invalid_token`, `inv
 `internal`.
 
 When the server removed the participant, `Disconnected.error.reason` says why: `kicked`, `banned` or
-`moderation`, `room_closed`, `replaced`, `account_suspended`, or `free_allowance_exhausted` (a Free
-account without a payment card has used up its allowance).
+`moderation`, `room_closed`, `replaced`, `account_suspended`, `free_allowance_exhausted` (a Free
+account has used up its allowance), or `spending_limit` (a Pro or Business account stayed at its
+spending limit). Once the server has said so, a close that would otherwise be retried (the connection
+dropping before the close frame) ends the room the same way.
 
 The room stays connected when the server refuses something for a limit; `on_event` gets
 `LimitExceeded` with the server's name for the limit (`publish_tracks`, `subscribe_tracks`, and
@@ -514,7 +542,8 @@ The tests of `purpleume.rtc` run when its extra is installed (`-e ".[rtc,dev]"`)
 otherwise.
 
 `tests/data/` holds copies of the canonical test vectors of the main repository
-(`internal/token/testdata/vectors.json`, `internal/webhook/testdata/signature_vectors.json`).
+(`internal/token/testdata/vectors.json`, `internal/webhook/testdata/signature_vectors.json`) and of
+the Go SDK (`sdk/go/testdata/extra_token_vectors.json`, `sdk/go/testdata/edge_placement_vectors.json`).
 `tests/test_vectors_in_sync.py` fails when a copy differs from the original.
 
 ## License

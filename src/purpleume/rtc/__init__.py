@@ -38,6 +38,7 @@ from ._types import (
     MessagesStateChanged,
     Moderation,
     ModerationChanged,
+    ModerationPause,
     ModerationStatus,
     ModerationStatusChanged,
     Participant,
@@ -72,6 +73,7 @@ __all__ = [
     "Limits",
     "Permissions",
     "Moderation",
+    "ModerationPause",
     "ModerationStatus",
     "ConnectionStats",
     # media

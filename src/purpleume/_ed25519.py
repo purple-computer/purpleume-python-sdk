@@ -1,23 +1,36 @@
-"""Ed25519 (RFC 8032, section 5.1) in pure Python, for signing connection tokens.
+"""Ed25519 (RFC 8032, section 5.1), for signing connection tokens.
 
-The SDK has no runtime dependencies, and the standard library has no
-Ed25519, so this module implements the parts the SDK needs: the key pair of
-a 32-byte seed, signing, and verification (used by the tests). It follows
-the reference code of RFC 8032 section 6 with extended coordinates.
+When the ``cryptography`` package is installed, signing and the public key
+come from it (OpenSSL, constant time). The SDK itself has no runtime
+dependencies and the standard library has no Ed25519, so without it this
+module does the work in pure Python: the key pair of a 32-byte seed, signing,
+and verification (used by the tests). That part follows the reference code of
+RFC 8032 section 6 with extended coordinates. Both give the same bytes:
+Ed25519 signatures are deterministic.
 
-Speed is irrelevant here (one signature per token, a few milliseconds).
-Constant time is not attempted either: Python big integers are not constant
-time. The secret it handles is the token signing key derived from the API
-secret, on the customer's own server; a local timing attacker there could
-also read the API secret itself.
+The pure-Python scalar multiplication of secret scalars (the key and the
+per-signature nonce) is a Montgomery ladder: the same additions in the same
+order for every scalar, with no branch on its bits. Python big integers are
+not constant time, so a small timing difference can remain; a token endpoint
+that anyone may call many times is the case ``cryptography`` is for.
+Verification handles public data only and keeps the plain double-and-add.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 __all__ = ["public_key", "sign", "verify"]
+
+try:  # optional: used when present
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as _Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding as _Encoding
+    from cryptography.hazmat.primitives.serialization import PublicFormat as _PublicFormat
+
+    _crypto: Any = _Ed25519PrivateKey
+except Exception:  # not installed, or an installation that cannot load
+    _crypto = None
 
 _P = 2**255 - 19
 _L = 2**252 + 27742317777372353535851937790883648493
@@ -50,6 +63,29 @@ def _mul(s: int, p: _Point) -> _Point:
         p = _add(p, p)
         s >>= 1
     return q
+
+
+def _cswap(bit: int, a: _Point, b: _Point) -> Tuple[_Point, _Point]:
+    """``(b, a)`` when ``bit`` is 1, else ``(a, b)``, without a branch on ``bit``."""
+    mask = -bit  # 0 or ...111 (all ones)
+    t = [mask & (x ^ y) for x, y in zip(a, b)]
+    return (
+        (a[0] ^ t[0], a[1] ^ t[1], a[2] ^ t[2], a[3] ^ t[3]),
+        (b[0] ^ t[0], b[1] ^ t[1], b[2] ^ t[2], b[3] ^ t[3]),
+    )
+
+
+def _mul_secret(s: int, p: _Point) -> _Point:
+    """``s * p`` for a secret ``s`` < 2**255: a Montgomery ladder over all 255
+    bits, so the work does not depend on the value of ``s``."""
+    r0: _Point = (0, 1, 1, 0)  # neutral element
+    r1 = p
+    for i in range(254, -1, -1):
+        bit = (s >> i) & 1
+        r0, r1 = _cswap(bit, r0, r1)
+        r0, r1 = _add(r0, r0), _add(r0, r1)
+        r0, r1 = _cswap(bit, r0, r1)
+    return r0
 
 
 def _equal(a: _Point, b: _Point) -> bool:
@@ -112,16 +148,40 @@ def _expand(seed: bytes) -> Tuple[int, bytes]:
 
 def public_key(seed: bytes) -> bytes:
     """Return the 32-byte public key of a 32-byte seed (RFC 8032 5.1.5)."""
-    a, _ = _expand(seed)
-    return _compress(_mul(a, _G))
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    if _crypto is not None:
+        try:
+            raw: bytes = _crypto.from_private_bytes(seed).public_key().public_bytes(_Encoding.Raw, _PublicFormat.Raw)
+            return raw
+        except Exception:  # an OpenSSL without Ed25519: the pure-Python way gives the same bytes
+            pass
+    return _pure_public_key(seed)
 
 
 def sign(seed: bytes, message: bytes) -> bytes:
     """Return the 64-byte signature of ``message`` (RFC 8032 5.1.6). Deterministic."""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    if _crypto is not None:
+        try:
+            sig: bytes = _crypto.from_private_bytes(seed).sign(message)
+            return sig
+        except Exception:  # an OpenSSL without Ed25519: the pure-Python way gives the same bytes
+            pass
+    return _pure_sign(seed, message)
+
+
+def _pure_public_key(seed: bytes) -> bytes:
+    a, _ = _expand(seed)
+    return _compress(_mul_secret(a, _G))
+
+
+def _pure_sign(seed: bytes, message: bytes) -> bytes:
     a, prefix = _expand(seed)
-    pub = _compress(_mul(a, _G))
+    pub = _compress(_mul_secret(a, _G))
     r = int.from_bytes(_sha512(prefix + message), "little") % _L
-    big_r = _compress(_mul(r, _G))
+    big_r = _compress(_mul_secret(r, _G))
     k = int.from_bytes(_sha512(big_r + pub + message), "little") % _L
     s = (r + k * a) % _L
     return big_r + int.to_bytes(s, 32, "little")

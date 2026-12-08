@@ -15,7 +15,7 @@ import hmac
 import json
 import re
 import time
-from typing import List, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, List, Optional, Protocol, Sequence, Tuple, Union
 
 from .errors import ValidationError, WebhookSignatureError
 from .events import Event
@@ -84,19 +84,24 @@ def verify_signature(
     raw_body: BytesLike,
     signature_header: str,
     secret: str,
-    tolerance: int = DEFAULT_TOLERANCE,
+    tolerance: Optional[float] = DEFAULT_TOLERANCE,
     now: Optional[float] = None,
 ) -> None:
     """Check the signature only; raise :class:`WebhookSignatureError` unless it is valid.
 
     ``tolerance`` is in seconds and applies in both directions (stale and
-    future timestamps are rejected); a value <= 0 means the default of 300.
+    future timestamps are rejected); ``None`` or a value <= 0 means the default
+    of 300, as in the Node and Go SDKs.
     An empty ``secret`` is a configuration error: :class:`ValidationError`.
     """
     _check_secret(secret)
     body = _body_bytes(raw_body)
     if not isinstance(signature_header, str):
         raise WebhookSignatureError("missing signature header", reason="format")
+    if tolerance is None:
+        tolerance = DEFAULT_TOLERANCE
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or tolerance != tolerance:
+        raise ValidationError("tolerance must be a number of seconds")
     if tolerance <= 0:
         tolerance = DEFAULT_TOLERANCE
 
@@ -138,7 +143,7 @@ def verify_webhook(
     raw_body: BytesLike,
     signature_header: str,
     secret: str,
-    tolerance: int = DEFAULT_TOLERANCE,
+    tolerance: Optional[float] = DEFAULT_TOLERANCE,
     now: Optional[float] = None,
 ) -> Event:
     """Verify a delivery and return its event.
@@ -157,20 +162,33 @@ def verify_webhook(
         raise WebhookSignatureError("the signed body is not an event object", reason="payload") from None
 
 
+class _Headers(Protocol):
+    """Anything with ``items()``: a dict, ``email.message.Message`` (http.server), a multidict."""
+
+    def items(self) -> Iterable[Tuple[str, Any]]: ...
+
+
 def verify_webhook_request(
     raw_body: BytesLike,
-    headers: Mapping[str, str],
+    headers: "_Headers",
     secret: str,
-    tolerance: int = DEFAULT_TOLERANCE,
+    tolerance: Optional[float] = DEFAULT_TOLERANCE,
     now: Optional[float] = None,
 ) -> Event:
-    """Like :func:`verify_webhook`, taking the request's header mapping (any letter case)."""
+    """Like :func:`verify_webhook`, taking the request's header mapping (any letter case).
+
+    A header sent more than once is refused like a missing one, as in the Node
+    and Go SDKs. Pass a mapping that keeps repeated headers (the
+    ``email.message.Message`` of ``http.server``, or a list per name) to have
+    that checked: a plain ``dict`` keeps only one of them.
+    """
     _check_secret(secret)
-    value: Optional[str] = None
+    values: List[Any] = []
     for name, v in headers.items():
         if isinstance(name, str) and name.lower() == "purpleume-signature":
-            value = v
-            break
-    if value is None:
+            values.extend(v if isinstance(v, (list, tuple)) else [v])
+    if not values:
         raise WebhookSignatureError("the Purpleume-Signature header is missing", reason="format")
-    return verify_webhook(raw_body, value, secret, tolerance, now)
+    if len(values) > 1:
+        raise WebhookSignatureError("the Purpleume-Signature header is sent more than once", reason="format")
+    return verify_webhook(raw_body, values[0], secret, tolerance, now)

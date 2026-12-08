@@ -6,6 +6,7 @@ import datetime as _dt
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
+from ..models import _Malformed, parse_datetime
 from ._errors import RTCError
 
 if TYPE_CHECKING:
@@ -68,19 +69,38 @@ class Permissions:
 
 
 @dataclass(frozen=True)
+class ModerationPause:
+    """Why the account's moderation is paused.
+
+    ``reason``: ``quota`` (a Free account has used the billing period's free
+    moderation) or ``review`` (its sign-up is being reviewed); newer servers
+    may send reasons this SDK does not know yet. ``resumes_at`` is when
+    moderation is expected to resume (an aware UTC datetime, usually with
+    ``quota``), ``None`` when not known.
+    """
+
+    reason: str = ""
+    resumes_at: Optional[_dt.datetime] = None
+
+
+@dataclass(frozen=True)
 class Moderation:
     """The moderation state of one publication.
 
-    ``state``: ``off``, ``clear``, ``flagged`` or ``unavailable`` (not analysed
-    now). ``action`` is what the project does while it is flagged: ``notify``,
-    ``blur``, ``block`` or ``disconnect``. ``reason`` and ``fail_mode`` are set
-    while this track, and not the service as a whole, is not analysed.
+    ``state``: ``off``, ``clear``, ``flagged``, ``unavailable`` (not analysed
+    now) or ``paused`` (the account's moderation is paused: the video flows
+    unanalysed and is not concealed). ``action`` is what the project does
+    while it is flagged: ``notify``, ``blur``, ``block`` or ``disconnect``.
+    ``reason`` and ``fail_mode`` are set while this track, and not the
+    service as a whole, is not analysed. ``pause`` is set exactly while the
+    state is ``paused``.
     """
 
     state: str = "off"
     action: str = ""
     reason: str = ""
     fail_mode: str = ""
+    pause: Optional[ModerationPause] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +201,8 @@ class Publication:
         self._room, self._owner = room, owner
         self._sid, self._kind, self._source = sid, kind, source
         self._muted = self._paused = self._gone = False
+        # own tracks only: who holds the mute
+        self._muted_by_server = self._muted_by_publisher = False
         self._layers: Tuple[Layer, ...] = ()
         self._quality = "auto"
         self._mod = Moderation()
@@ -211,6 +233,23 @@ class Publication:
         return self._muted
 
     @property
+    def muted_by_server(self) -> bool:
+        """Whether the server has muted this own track (the REST API, for
+        example a host muting a participant). Only the server can lift it:
+        ``Room.set_muted(audio, False)`` raises ``forbidden`` meanwhile.
+        ``muted`` is true as well. Always false for the tracks of others."""
+        return self._muted_by_server
+
+    @property
+    def muted_by_publisher(self) -> bool:
+        """Whether the program has muted this own track itself
+        (``Room.set_muted``). It is kept apart from ``muted_by_server``: an own
+        track the server has muted can be muted too, and then stays muted when
+        the server lifts its mute. ``muted`` is ``muted_by_publisher or
+        muted_by_server``. Always false for the tracks of others."""
+        return self._muted_by_publisher
+
+    @property
     def paused(self) -> bool:
         """Whether the server holds back this subscribed video because the
         connection of this program cannot carry it."""
@@ -225,6 +264,13 @@ class Publication:
     @property
     def moderation(self) -> Moderation:
         return self._mod
+
+    @property
+    def moderation_pause(self) -> Optional[ModerationPause]:
+        """Why the account's moderation is paused; ``None`` unless
+        ``moderation.state`` is ``paused``. A paused track is not analysed and
+        not concealed: its video flows."""
+        return self._mod.pause
 
     @property
     def concealed(self) -> bool:
@@ -318,7 +364,10 @@ class SubscriptionFailed(Event):
 
 @dataclass(frozen=True)
 class TrackMuted(Event):
-    """A mute or unmute, of others by anyone or of an own track by the server."""
+    """A mute or unmute, of others by anyone or of an own track by the server.
+    For an own track it also comes when who holds the mute changes
+    (``Publication.muted_by_server``, ``muted_by_publisher``) while ``muted``
+    stays the same."""
 
     participant: Participant
     publication: Publication
@@ -337,9 +386,19 @@ class TrackPaused(Event):
 
 @dataclass(frozen=True)
 class ModerationChanged(Event):
-    """A video track was flagged or cleared (``state``). See
-    ``Publication.concealed`` for what a program that shows or records video
-    has to do."""
+    """A video track was flagged or cleared, or the account's moderation was
+    paused or resumed for it (``state``: ``flagged``, ``clear``, ``paused``,
+    ``resumed``). See ``Publication.concealed`` for what a program that shows
+    or records video has to do.
+
+    With ``paused`` the video is not analysed (with fail mode ``open`` it keeps
+    flowing, with ``closed`` the server holds it back) and is not concealed; what to do with it (hold it back from public view, show a
+    notice, or let it play) is the program's choice. ``reason`` (``quota``,
+    ``review``, ...) and ``resumes_at`` (``None`` when not known) are set
+    with ``paused`` only; ``category``, ``action`` and ``incident_id`` are
+    empty with ``paused`` and ``resumed``. After ``resumed`` the track is
+    ``clear`` again.
+    """
 
     participant: Participant
     publication: Publication
@@ -347,11 +406,15 @@ class ModerationChanged(Event):
     category: str  # sexual, violence, dangerous
     action: str
     incident_id: str
+    reason: Optional[str] = None
+    resumes_at: Optional[_dt.datetime] = None
 
 
 @dataclass(frozen=True)
 class TrackModerationChanged(Event):
-    """One video track is not analysed any more, or is again."""
+    """One video track is not analysed any more, or is again, or a change of
+    the project's moderation settings made it moderated or no longer moderated
+    (state ``off``)."""
 
     participant: Participant
     publication: Publication
@@ -466,10 +529,27 @@ def parse_fail_mode(d: JSON, key: str) -> str:
     return "closed" if text(d, key) == "closed" else "open"
 
 
+def parse_time(d: JSON, key: str) -> Optional[_dt.datetime]:
+    """An RFC 3339 member; ``None`` when absent or not a timestamp."""
+    v = text(d, key)
+    if not v:
+        return None
+    try:
+        return parse_datetime(v)
+    except (ValueError, _Malformed):
+        return None
+
+
+def parse_pause(d: JSON) -> ModerationPause:
+    return ModerationPause(text(d, "reason"), parse_time(d, "resumesAt"))
+
+
 def parse_moderation(track: JSON) -> Moderation:
     state = text(track, "moderation")
     if state == "flagged":
         return Moderation(state, parse_action(track, "moderationAction"))
+    if state == "paused":
+        return Moderation(state, pause=parse_pause(obj(track, "moderationPause")))
     return Moderation(state if state in ("clear", "unavailable") else "off")
 
 

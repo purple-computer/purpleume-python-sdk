@@ -16,6 +16,7 @@ COPIES = [
     ("token_vectors.json", "internal/token/testdata/vectors.json"),
     ("webhook_signature_vectors.json", "internal/webhook/testdata/signature_vectors.json"),
     ("extra_token_vectors.json", "sdk/go/testdata/extra_token_vectors.json"),
+    ("edge_placement_vectors.json", "sdk/go/testdata/edge_placement_vectors.json"),
 ]
 
 

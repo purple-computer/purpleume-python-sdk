@@ -229,3 +229,64 @@ def test_helpful_import_error_without_httpx(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(ImportError, match=r"purpleume\[async\]"):
         AsyncClient(SECRET)
+
+
+def test_a_404_after_an_uncertain_delete_is_its_success(stub: Stub, sleep: FakeSleep) -> None:
+    # As in the sync client.
+    stub.error(502, "internal")
+    stub.error(404, "not_found")
+    assert run(stub.url, sleep, lambda c: _done(c.rooms.close("standup"))) == "done"
+    stub.error(502, "internal")
+    stub.error(404, "not_found")
+    with pytest.raises(NotFoundError):
+        run(stub.url, sleep, lambda c: c.participants.remove("standup", "user-42", ban=True))
+
+
+def test_iterator_stops_when_a_cursor_comes_back(stub: Stub, sleep: FakeSleep) -> None:
+    # As in the sync client.
+    for cursor in ("a", "b", "a", "b"):
+        stub.reply(200, {"data": [ROOM], "nextCursor": cursor})
+
+    async def body(c: AsyncClient) -> int:
+        return len([r async for r in c.rooms.list_all()])
+
+    assert run(stub.url, sleep, body) == 3
+    assert len(stub.requests) == 3
+
+
+def test_timeout_limits_the_whole_attempt(sleep: FakeSleep) -> None:
+    import socket
+    import threading
+    import time
+
+    # Headers at once, then one byte of the body every 0.1 s.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    stop = threading.Event()
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n")
+        try:
+            while not stop.is_set():
+                conn.sendall(b" ")
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(APIConnectionError) as e:
+            run("http://127.0.0.1:%d" % listener.getsockname()[1], sleep, lambda c: c.rooms.get("standup"), timeout=0.5, max_retries=0)
+        assert time.monotonic() - started < 2.0
+        assert "timed out" in str(e.value)
+    finally:
+        stop.set()
+        t.join(5)
+        listener.close()

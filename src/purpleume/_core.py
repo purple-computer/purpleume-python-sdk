@@ -61,6 +61,9 @@ class Request:
     # know whether the server applied it? (A 429 is always safe to repeat.)
     retry_safe: bool = False
     auth: bool = True
+    # A DELETE whose end state is "it is not there": a 404 after a try that may
+    # have gone through (a 5xx, a network failure) means that try did it.
+    gone_is_done: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,13 @@ class Core:
                 return None
             return max(wait or 0.0, self._backoff(attempt))
         return None
+
+    @staticmethod
+    def done_if_gone(request: Request, uncertain: bool, response: Response) -> bool:
+        """Whether a 404 is the success of an earlier try: ``uncertain`` is True
+        when an earlier try ended in a 5xx or without a response, so the server
+        may have done the work then."""
+        return request.gone_is_done and uncertain and response.status == 404
 
     def delay_after_failure(self, request: Request, attempt: int) -> Optional[float]:
         """Like :meth:`delay_after_response` for a send that produced no response."""

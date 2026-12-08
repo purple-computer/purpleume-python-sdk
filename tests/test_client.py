@@ -68,7 +68,7 @@ def test_headers_auth_and_user_agent(stub: Stub, client: Client) -> None:
     assert r.headers["user-agent"] == "purpleume-python/" + purpleume.__version__
     assert r.headers["accept"] == "application/json"
     assert "content-type" not in r.headers
-    assert purpleume.__version__ == "0.1.0b1"
+    assert purpleume.__version__ == "0.1.0b2"
 
 
 def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client) -> None:
@@ -94,13 +94,17 @@ def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client)
 
 
 def test_regions_cores_and_edges(stub: Stub, client: Client) -> None:
-    stub.reply(200, json.loads('{"data":[{"id":"global","name":"Global","status":"available","rtcUrl":"wss://global.rtc.purpleume.com/rtc","pingUrl":"https://sjc.rtc.purpleume.com/ping","moderation":{"mode":"local"},"cores":[{"id":"sjc","name":"Fremont","status":"available","rtcUrl":"wss://sjc.rtc.purpleume.com/rtc","pingUrl":"https://sjc.rtc.purpleume.com/ping"},{"id":"ams","name":"Amsterdam","status":"degraded","rtcUrl":"wss://ams.rtc.purpleume.com/rtc","pingUrl":"https://ams.rtc.purpleume.com/ping"}],"edges":[{"id":"nrt","name":"Tokyo, JP","rtcUrl":"wss://nrt.rtc.purpleume.com/rtc","pingUrl":"https://nrt.rtc.purpleume.com/ping"}]}]}'))
+    stub.reply(200, json.loads('{"data":[{"id":"global","name":"Global","status":"available","rtcUrl":"wss://global.rtc.purpleume.com/rtc","pingUrl":"https://sjc.rtc.purpleume.com/ping","moderation":{"mode":"local"},"cores":[{"id":"sjc","name":"Fremont","status":"available","rtcUrl":"wss://sjc.rtc.purpleume.com/rtc","pingUrl":"https://sjc.rtc.purpleume.com/ping"},{"id":"ams","name":"Amsterdam","status":"degraded","rtcUrl":"wss://ams.rtc.purpleume.com/rtc","pingUrl":"https://ams.rtc.purpleume.com/ping"}],"edges":[{"id":"nrt","name":"Tokyo, JP","rtcUrl":"wss://nrt.rtc.purpleume.com/rtc","pingUrl":"https://nrt.rtc.purpleume.com/ping"},{"id":"nrt2","name":"Tokyo, JP","rtcUrl":"wss://nrt2.rtc.purpleume.com/rtc","pingUrl":"https://nrt2.rtc.purpleume.com/ping","pop":"nrt"}]}]}'))
     (g,) = client.regions.list()
     assert [(c.id, c.name, c.status, c.rtc_url, c.ping_url) for c in g.cores] == [
         ("sjc", "Fremont", "available", "wss://sjc.rtc.purpleume.com/rtc", "https://sjc.rtc.purpleume.com/ping"),
         ("ams", "Amsterdam", "degraded", "wss://ams.rtc.purpleume.com/rtc", "https://ams.rtc.purpleume.com/ping"),
     ]
-    assert [(e.id, e.name, e.ping_url) for e in g.edges] == [("nrt", "Tokyo, JP", "https://nrt.rtc.purpleume.com/ping")]
+    # An older server sends no pop: it is then empty.
+    assert [(e.id, e.name, e.ping_url, e.pop) for e in g.edges] == [
+        ("nrt", "Tokyo, JP", "https://nrt.rtc.purpleume.com/ping", ""),
+        ("nrt2", "Tokyo, JP", "https://nrt2.rtc.purpleume.com/ping", "nrt"),
+    ]
 
 
 def test_regions_without_cores(stub: Stub, client: Client) -> None:
@@ -399,6 +403,16 @@ def test_iterator_does_not_loop_on_a_repeated_cursor(stub: Stub, client: Client)
     assert len(stub.requests) == 2
 
 
+def test_iterator_stops_when_a_cursor_comes_back(stub: Stub, client: Client) -> None:
+    # A -> B -> A would go round for ever.
+    stub.reply(200, {"data": [ROOM], "nextCursor": "a"})
+    stub.reply(200, {"data": [ROOM], "nextCursor": "b"})
+    stub.reply(200, {"data": [ROOM], "nextCursor": "a"})
+    stub.reply(200, {"data": [ROOM], "nextCursor": "b"})
+    assert len(list(client.rooms.list_all())) == 3
+    assert len(stub.requests) == 3
+
+
 def test_single_page_calls(stub: Stub, client: Client) -> None:
     stub.reply(200, {"data": [ROOM], "nextCursor": "next"})
     page = client.rooms.list(cursor="cur", limit=1)
@@ -595,6 +609,109 @@ def test_5xx_retry_of_repeatable_writes(stub: Stub, client: Client, sleep: FakeS
     stub.reply(204)
     call(client)
     assert len(stub.requests) == 2 and sleep.calls == [0.5]
+
+
+GONE_IS_DONE: List[Callable[[Client], Any]] = [
+    lambda c: c.rooms.close("standup"),
+    lambda c: c.participants.remove("standup", "user-42"),
+    lambda c: c.webhooks.delete("wh_1"),
+]
+
+
+@pytest.mark.parametrize("call", GONE_IS_DONE)
+def test_a_404_after_an_uncertain_delete_is_its_success(stub: Stub, client: Client, sleep: FakeSleep, call: Callable[[Client], Any]) -> None:
+    # The first try may have been applied before the 502: the 404 of the second is that success.
+    stub.error(502, "internal")
+    stub.error(404, "not_found")
+    assert call(client) is None
+    assert len(stub.requests) == 2
+
+
+@pytest.mark.parametrize("call", GONE_IS_DONE)
+def test_a_404_at_the_first_try_is_still_an_error(stub: Stub, client: Client, call: Callable[[Client], Any]) -> None:
+    stub.error(404, "not_found")
+    with pytest.raises(NotFoundError):
+        call(client)
+
+
+def test_a_404_after_a_429_or_an_uncertain_ban_is_still_an_error(stub: Stub, client: Client, sleep: FakeSleep) -> None:
+    # A 429 was not processed; a kick with a ban may not have written the ban.
+    stub.error(429, "rate_limited")
+    stub.error(404, "not_found")
+    with pytest.raises(NotFoundError):
+        client.rooms.close("standup")
+    stub.error(502, "internal")
+    stub.error(404, "not_found")
+    with pytest.raises(NotFoundError):
+        client.participants.remove("standup", "user-42", ban=True)
+
+
+def test_a_404_after_a_network_failure_is_the_delete_s_success(sleep: FakeSleep) -> None:
+    import socket
+    import threading
+
+    # The first connection is dropped without an answer, the second gets a 404.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+
+    def serve() -> None:
+        first, _ = listener.accept()
+        first.recv(65536)
+        first.close()
+        second, _ = listener.accept()
+        second.recv(65536)
+        body = b'{"error":{"code":"not_found","message":"no such room"}}'
+        second.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+        second.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        c = Client(SECRET, base_url="http://127.0.0.1:%d" % listener.getsockname()[1], sleep=sleep, timeout=5)
+        c.rooms.close("standup")  # no NotFoundError
+    finally:
+        t.join(5)
+        listener.close()
+
+
+def test_timeout_limits_the_whole_attempt(sleep: FakeSleep) -> None:
+    import socket
+    import threading
+    import time as _time
+
+    # Headers at once, then one byte of the body every 0.1 s: each read is quick, the whole is not.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    stop = threading.Event()
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n")
+        try:
+            while not stop.is_set():
+                conn.sendall(b" ")
+                _time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        c = Client(SECRET, base_url="http://127.0.0.1:%d" % listener.getsockname()[1], sleep=sleep, timeout=0.5, max_retries=0)
+        started = _time.monotonic()
+        with pytest.raises(APIConnectionError) as e:
+            c.rooms.get("standup")
+        assert _time.monotonic() - started < 2.0
+        assert "timed out" in str(e.value)
+    finally:
+        stop.set()
+        t.join(5)
+        listener.close()
 
 
 def test_5xx_retry_of_patch_and_token_mint(stub: Stub, client: Client, sleep: FakeSleep) -> None:
