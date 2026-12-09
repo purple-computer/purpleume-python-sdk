@@ -178,6 +178,16 @@ def parse_with(parser: Callable[[JSON], T], value: Any, what: str) -> T:
         ) from None
 
 
+def _meters(d: JSON) -> Dict[str, int]:
+    """The optional ``meters`` object of a usage row: meter id to minutes."""
+    v = d.get("meters")
+    if v is None:
+        return {}
+    if not isinstance(v, Mapping):
+        raise _Malformed("member 'meters' is not an object")
+    return {str(k): _int(v, k) for k in v}
+
+
 def _raw() -> Any:
     return field(default_factory=dict, repr=False, compare=False)
 
@@ -512,12 +522,26 @@ class UsagePeriod:
     period: str
     participant_minutes: int
     moderation_minutes: int
+    #: Minutes by meter id, for the room classes and moderation modes
+    #: (``participant_minutes``, ``participant_minutes_1080p``,
+    #: ``participant_minutes_2160p``, ``participant_minutes_audio``,
+    #: ``moderation_minutes``, ``moderation_fixed_minutes``). Meters without
+    #: minutes are absent. They add up to ``participant_minutes`` and
+    #: ``moderation_minutes``.
+    meters: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class UsageTotals:
     participant_minutes: int
     moderation_minutes: int
+    #: Minutes by meter id, for the room classes and moderation modes
+    #: (``participant_minutes``, ``participant_minutes_1080p``,
+    #: ``participant_minutes_2160p``, ``participant_minutes_audio``,
+    #: ``moderation_minutes``, ``moderation_fixed_minutes``). Meters without
+    #: minutes are absent. They add up to ``participant_minutes`` and
+    #: ``moderation_minutes``.
+    meters: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -595,12 +619,14 @@ class UsageReport:
                     period=_str(r, "period"),
                     participant_minutes=_int(r, "participantMinutes"),
                     moderation_minutes=_int(r, "moderationMinutes"),
+                    meters=_meters(r),
                 )
                 for r in rows
             ],
             totals=UsageTotals(
                 participant_minutes=_int(totals, "participantMinutes"),
                 moderation_minutes=_int(totals, "moderationMinutes"),
+                meters=_meters(totals),
             ),
             free_tier=None
             if free is None

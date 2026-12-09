@@ -21,7 +21,7 @@ pip install "purpleume[rtc]"     # adds purpleume.rtc (uses aiortc and PyAV)
 
 Python 3.9 or later, 3.11 or later for `purpleume.rtc`. Fully typed (`py.typed`).
 
-Preview release (`0.1.0b2`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0b3`) during beta testing: the API can still change between preview versions.
 While only preview versions exist, `pip install purpleume` installs the latest one. The first
 published version already supports the region `global` (the default for locally signed tokens).
 

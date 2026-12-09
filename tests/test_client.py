@@ -68,7 +68,7 @@ def test_headers_auth_and_user_agent(stub: Stub, client: Client) -> None:
     assert r.headers["user-agent"] == "purpleume-python/" + purpleume.__version__
     assert r.headers["accept"] == "application/json"
     assert "content-type" not in r.headers
-    assert purpleume.__version__ == "0.1.0b2"
+    assert purpleume.__version__ == "0.1.0b3"
 
 
 def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client) -> None:
@@ -248,8 +248,10 @@ def test_send_message(stub: Stub, client: Client) -> None:
 def test_usage(stub: Stub, client: Client) -> None:
     report = {
         "from": "2026-11-01", "to": "2026-11-15", "granularity": "day",
-        "data": [{"period": "2026-11-01", "participantMinutes": 10, "moderationMinutes": 2}],
-        "totals": {"participantMinutes": 10, "moderationMinutes": 2},
+        "data": [{"period": "2026-11-01", "participantMinutes": 10, "moderationMinutes": 2,
+                  "meters": {"participant_minutes": 6, "participant_minutes_audio": 4, "moderation_minutes": 2}}],
+        "totals": {"participantMinutes": 10, "moderationMinutes": 2,
+                   "meters": {"participant_minutes": 6, "participant_minutes_audio": 4, "moderation_minutes": 2}},
         "freeTier": {
             "periodStart": "2026-10-31T09:30:00Z", "periodEnd": "2026-11-30T09:30:00Z",
             "participantMinutesIncluded": 10000, "participantMinutesUsed": 10,
@@ -259,6 +261,8 @@ def test_usage(stub: Stub, client: Client) -> None:
     u = client.usage.get(from_date=dt.date(2026, 11, 1), to_date="2026-11-15", granularity="day", region="sjc")
     assert (u.from_date, u.to_date) == (dt.date(2026, 11, 1), dt.date(2026, 11, 15))
     assert u.data[0].participant_minutes == 10 and u.totals.moderation_minutes == 2
+    assert u.data[0].meters == {"participant_minutes": 6, "participant_minutes_audio": 4, "moderation_minutes": 2}
+    assert u.totals.meters["participant_minutes_audio"] == 4
     assert u.free_tier is not None
     assert u.free_tier.participant_minutes_included == 10000 and u.free_tier.moderation_minutes_used is None
     utc = dt.timezone.utc
