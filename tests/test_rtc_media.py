@@ -280,6 +280,18 @@ def test_video(codec: str) -> None:
         assert track._on_frame(codec, data[2], 3000 * 12, False) is True
         assert track._on_frame(codec, data[0], 3000 * 13, False) is False
         assert round((await stream.__anext__()).timestamp * 30) == 13
+        # Padding (an empty frame) is skipped and does not stop the decoder (#241).
+        assert track._on_frame(codec, b"", 3000 * 13, False) is False
+        assert track._on_frame(codec, data[1], 3000 * 14, False) is False
+        assert round((await stream.__anext__()).timestamp * 30) == 14
+        assert track._on_frame(codec, b"", 3000 * 14, True) is True  # but a loss still counts
+        assert track._on_frame(codec, data[2], 3000 * 15, False) is True
+        # A decoder that failed is replaced at the next keyframe.
+        track._decoder.decode(av.Packet(b""))  # what an empty packet did: draining for ever
+        assert track._on_frame(codec, data[0], 3000 * 16, False) is False
+        await asyncio.sleep(0.1)
+        assert track._on_frame(codec, data[0], 3000 * 17, False) is False
+        assert round((await stream.__anext__()).timestamp * 30) == 17
         # Data that cannot be decoded asks for one too.
         track._on_frame(codec, b"\0\0\0\1\x65garbage" if codec == "h264" else b"\0garbage", 3000 * 14, False)
         await asyncio.sleep(0.1)

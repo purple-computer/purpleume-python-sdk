@@ -397,7 +397,11 @@ class Room:
         and returns when the server has accepted the message, which says
         nothing about who has read it. Messages are not stored: whoever is not
         connected does not get them. After an error with the code ``timeout``
-        or ``connection_failed`` the message may have been delivered."""
+        or ``connection_failed`` the message may have been delivered.
+
+        Without an open connection for messages it raises ``not_connected``,
+        with one exception: while the connection is being opened for the first
+        time after joining, it waits for it, at most 10 seconds."""
         if self._msgs is None:
             raise RTCError("not_connected", "messages are off; connect with messages=True")
         return await self._msgs.send(payload, topic, to)

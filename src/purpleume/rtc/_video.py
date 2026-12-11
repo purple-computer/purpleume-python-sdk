@@ -151,6 +151,14 @@ class RemoteVideoTrack:
 
     def _on_frame(self, codec: str, data: bytes, rtp_time: int, broken: bool) -> bool:
         """An encoded frame; returns whether a keyframe has to be asked for."""
+        if not data:
+            # Only padding: the sender probes the bandwidth with RTP packets that
+            # carry no media, on its highest layer (#241). An empty packet would
+            # put the decoder into draining, and it would refuse every packet
+            # after it.
+            if broken:
+                self._need_key = True
+            return broken
         if self._need_key or broken:
             if not is_keyframe(codec, data):
                 self._need_key = True
@@ -182,7 +190,13 @@ class RemoteVideoTrack:
                 try:
                     frames = await loop.run_in_executor(None, self._decoder.decode, av.Packet(data))
                 except av.FFmpegError:
-                    self._need_key = True
+                    # A decoder that failed may stay unusable: a new one starts
+                    # at the next keyframe, and the frames before it go.
+                    self._codec = ""
+                    while self._encoded and not is_keyframe(*self._encoded[0][:2]):
+                        self._encoded.popleft()
+                    if not self._encoded:
+                        self._need_key = True
                     continue
                 for f in frames:
                     frame = VideoFrame(f, (self._ts - self._origin) / CLOCK)

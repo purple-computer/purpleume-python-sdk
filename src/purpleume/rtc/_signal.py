@@ -9,6 +9,7 @@ import platform
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Tuple
+from urllib.parse import urlsplit
 
 import websockets
 from websockets.asyncio.client import ClientConnection, connect
@@ -243,7 +244,7 @@ async def dial_and_join(url: str, token: str, resume: Optional[JSON]) -> Tuple[C
         ws = await open_socket(url, DIAL_TIMEOUT)
     except websockets.InvalidStatus as e:
         if e.response.status_code != 429:
-            raise _unreachable(e) from None
+            raise _unreachable(e, url) from None
         after = e.response.headers.get("Retry-After", "")
         error = RTCError(
             "rate_limited",
@@ -252,7 +253,7 @@ async def dial_and_join(url: str, token: str, resume: Optional[JSON]) -> Tuple[C
         )
         raise JoinError(CloseInfo(4429), error) from None
     except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as e:
-        raise _unreachable(e) from None
+        raise _unreachable(e, url) from None
     conn = Connection(ws, url)
     join: JSON = {"type": "join", "id": 1, "token": token, "client": CLIENT}
     conn._next_id = 1
@@ -281,6 +282,13 @@ async def dial_and_join(url: str, token: str, resume: Optional[JSON]) -> Tuple[C
             abandon(ws)
 
 
-def _unreachable(e: Exception) -> JoinError:
-    # The text of some errors quotes the request; its type says enough.
-    return JoinError(CloseInfo(ABNORMAL), RTCError("connection_failed", "the server could not be reached (%s)" % type(e).__name__))
+def _unreachable(e: Exception, url: str) -> JoinError:
+    # The text of some errors quotes the request; its type says enough. The
+    # message names the host and the usual cause: where plain HTTPS passes, a
+    # proxy or a firewall can still stop WebSocket connections.
+    host = urlsplit(url).hostname or ""
+    message = "the server could not be reached (%s)" % type(e).__name__
+    if host:
+        message += ": no WebSocket connection to %s" % host
+    message += ". A proxy or a firewall may be blocking it"
+    return JoinError(CloseInfo(ABNORMAL), RTCError("connection_failed", message))

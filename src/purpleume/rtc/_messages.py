@@ -28,6 +28,9 @@ log = logging.getLogger("purpleume.rtc")
 
 HELLO_TIMEOUT = 10.0
 ACK_TIMEOUT = 10.0
+#: How long a send waits for the connection of a session that is being opened
+#: for the first time (#234).
+OPEN_WAIT = 10.0
 PROBE_TIMEOUT = 5.0
 FIRST_DELAY = 0.5
 MAX_DELAY = 30.0
@@ -47,11 +50,32 @@ class Messages:
         #: Set while the call is connected. New attempts wait for it.
         self.call_connected = asyncio.Event()
         self._stopped = False
+        #: Set and replaced whenever the state changes, the call is lost or
+        #: messages stop. Sends that wait for the connection to open watch it.
+        self._changed = asyncio.Event()
 
     def set_state(self, state: str) -> None:
         if self.state != state and not self._stopped:
             self.state = state
             self._room._emit(MessagesStateChanged(state))
+            self._wake()
+
+    def _wake(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def _opening(self) -> bool:
+        """The connection of this session is being opened for the first time
+        (right after joined), and the call is there."""
+        s = self._session
+        return (
+            s is not None
+            and not s.been_open
+            and s.ws is None
+            and self.state == "connecting"
+            and not self._stopped
+            and self.call_connected.is_set()
+        )
 
     def update(self, signaling: str, sid: str, offer: JSON) -> None:
         """The call is (again) connected at ``signaling`` as participant ``sid``."""
@@ -76,6 +100,7 @@ class Messages:
     def pause(self) -> None:
         """The call is away. An open socket is kept, it may outlive that."""
         self.call_connected.clear()
+        self._wake()
 
     def _end_session(self) -> None:
         if self._session is not None:
@@ -86,6 +111,7 @@ class Messages:
     def stop(self) -> None:
         self._end_session()
         self.state, self._stopped = "off", True
+        self._wake()
 
     async def send(self, payload: str, topic: Optional[str], to: Optional[Sequence[str]]) -> SentMessage:
         try:
@@ -100,6 +126,21 @@ class Messages:
             raise RTCError("invalid_request", "to must be a list of identities")
         if to is not None and len(to) > MAX_RECIPIENTS:
             raise RTCError("invalid_request", "at most %d identities can be addressed" % MAX_RECIPIENTS)
+        if self._opening():
+            # Being opened for the first time in this session (right after
+            # joined): wait for it a moment rather than fail. After a break the
+            # send fails at once, as before (docs/data.md 6). Nothing was sent
+            # yet, so this cannot deliver a message twice.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + OPEN_WAIT
+            while self._opening():
+                left = deadline - loop.time()
+                if left <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._changed.wait(), left)
+                except asyncio.TimeoutError:
+                    break
         s = self._session
         if s is not None and size > s.max_payload:
             raise RTCError("invalid_request", "the payload is longer than %d bytes" % s.max_payload)
@@ -124,6 +165,7 @@ class _Session:
         self.url, self.sid, self.ticket, self.max_payload = url, sid, ticket, max_payload
         self.can_send = True
         self.ws: Optional[ClientConnection] = None  # while it is ready
+        self.been_open = False  # a socket of this session has been ready once
         self._next_id = 0
         self._last_seen = 0.0
         self._pending: "Dict[int, asyncio.Future[SentMessage]]" = {}
@@ -202,6 +244,7 @@ class _Session:
             self.can_send = ready.get("canSend") is not False
             self._opened = self._last_seen = time.monotonic()
             self._probe.clear()
+            self.been_open = True
             keepalive = asyncio.get_running_loop().create_task(
                 self._keepalive(ws, number(ready, "pingIntervalMs") / 1000 or 25.0)
             )

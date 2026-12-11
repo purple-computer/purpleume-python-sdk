@@ -68,7 +68,7 @@ def test_headers_auth_and_user_agent(stub: Stub, client: Client) -> None:
     assert r.headers["user-agent"] == "purpleume-python/" + purpleume.__version__
     assert r.headers["accept"] == "application/json"
     assert "content-type" not in r.headers
-    assert purpleume.__version__ == "0.1.0b3"
+    assert purpleume.__version__ == "0.1.0b4"
 
 
 def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client) -> None:
