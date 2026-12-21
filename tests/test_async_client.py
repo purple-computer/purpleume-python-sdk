@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import datetime as dt
 from typing import Any, Awaitable, Callable, List, TypeVar
 
 import pytest
@@ -118,6 +119,16 @@ def test_every_group_is_callable(stub: Stub, sleep: FakeSleep) -> None:
         ("GET", "/v1/events"), ("GET", "/v1/moderation/settings"), ("PATCH", "/v1/moderation/settings"),
         ("GET", "/v1/moderation/incidents"),
     ]  # fmt: skip
+
+
+def test_async_tokens_revoke_all(stub: Stub, sleep: FakeSleep) -> None:
+    stub.reply(200, {"tokensValidFrom": "2026-12-20T05:37:51Z"})
+
+    async def body(c: AsyncClient) -> Any:
+        return (await c.tokens.revoke_all()).tokens_valid_from
+
+    assert run(stub.url, sleep, body) == dt.datetime(2026, 12, 20, 5, 37, 51, tzinfo=dt.timezone.utc)
+    assert [(r.method, r.target) for r in stub.requests] == [("POST", "/v1/tokens/revoke-all")]
 
 
 def test_async_iterators(stub: Stub, sleep: FakeSleep) -> None:

@@ -68,7 +68,7 @@ def test_headers_auth_and_user_agent(stub: Stub, client: Client) -> None:
     assert r.headers["user-agent"] == "purpleume-python/" + purpleume.__version__
     assert r.headers["accept"] == "application/json"
     assert "content-type" not in r.headers
-    assert purpleume.__version__ == "0.1.0b4"
+    assert purpleume.__version__ == "0.1.0b5"
 
 
 def test_public_endpoint_does_not_receive_the_secret(stub: Stub, client: Client) -> None:
@@ -156,6 +156,22 @@ def test_tokens_create(stub: Stub, client: Client) -> None:
     stub.reply(201, {"token": "t", "expiresAt": "2026-11-15T11:00:00Z", "region": "sjc", "rtcUrl": "wss://x"})
     client.tokens.create(room="r", identity="i", max_resolution="", moderation_mode="")
     assert stub.requests[3].json() == {"room": "r", "identity": "i"}  # "" = not set, as in the Go SDK
+
+
+def test_tokens_revoke_all(stub: Stub, client: Client) -> None:
+    stub.reply(200, {"tokensValidFrom": "2026-12-20T05:37:51Z"})
+    res = client.tokens.revoke_all()
+    assert res.tokens_valid_from == dt.datetime(2026, 12, 20, 5, 37, 51, tzinfo=UTC)
+    r = stub.requests[0]
+    assert (r.method, r.target, r.body) == ("POST", "/v1/tokens/revoke-all", b"")
+
+
+def test_tokens_revoke_all_is_retried_after_a_5xx(stub: Stub, client: Client, sleep: FakeSleep) -> None:
+    # Safe to repeat: a repeat only returns the same or a later instant.
+    stub.error(502, "internal")
+    stub.reply(200, {"tokensValidFrom": "2026-12-20T05:37:51Z"})
+    client.tokens.revoke_all()
+    assert len(stub.requests) == 2 and sleep.calls == [0.5]
 
 
 def test_rooms_get_and_close_paths_and_query(stub: Stub, client: Client) -> None:

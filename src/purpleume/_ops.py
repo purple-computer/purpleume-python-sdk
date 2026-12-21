@@ -154,6 +154,14 @@ def create_token(
     )
 
 
+def revoke_all_tokens() -> Op[m.TokensRevoked]:
+    # Safe to repeat: a repeat only returns the same or a later instant.
+    return Op(
+        Request("POST", "/v1/tokens/revoke-all", retry_safe=True),
+        m.parse_one(m.TokensRevoked.from_dict, "tokens revoked"),
+    )
+
+
 def list_regions() -> Op[List[m.Region]]:
     # Public endpoint (security: []): the secret is not sent.
     return Op(

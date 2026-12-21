@@ -2,6 +2,13 @@
 
 The website's changelog (https://purpleume.com/docs/changelog/) lists the changes that need action.
 
+## 0.1.0b5 (2026-12-21)
+
+- `client.tokens.revoke_all()` ends every connection token of the project issued
+  so far (`POST /v1/tokens/revoke-all`), tokens signed locally included. Participants who are
+  already connected stay connected. It is safe to repeat, so a server error or a broken
+  connection is retried, in the async client too.
+
 ## 0.1.0b4 (2026-12-11)
 
 - `purpleume.rtc`: when the signaling connection never opens, the error names the host and says

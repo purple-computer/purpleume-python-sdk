@@ -238,6 +238,18 @@ class Tokens(_Resource):
             )  # fmt: skip
         )
 
+    def revoke_all(self) -> m.TokensRevoked:
+        """End every connection token of the project issued so far
+        (``POST /v1/tokens/revoke-all``).
+
+        Whichever key signed a token, and whether the server or
+        :class:`purpleume.AccessToken` made it, a join with a token issued
+        before ``tokens_valid_from`` is refused. Participants already
+        connected stay; close their rooms to end those sessions too. Mint the
+        next tokens at or after ``tokens_valid_from``.
+        """
+        return self._c._run(ops.revoke_all_tokens())
+
 
 class Regions(_Resource):
     def list(self) -> List[m.Region]:

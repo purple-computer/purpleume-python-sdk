@@ -21,7 +21,7 @@ pip install "purpleume[rtc]"     # adds purpleume.rtc (uses aiortc and PyAV)
 
 Python 3.9 or later, 3.11 or later for `purpleume.rtc`. Fully typed (`py.typed`).
 
-Preview release (`0.1.0b4`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0b5`) during beta testing: the API can still change between preview versions.
 While only preview versions exist, `pip install purpleume` installs the latest one. The first
 published version already supports the region `global` (the default for locally signed tokens).
 
@@ -72,6 +72,10 @@ raised before anything is signed.
 
 `client.tokens.create(...)` mints the same kind of token on the server instead (`POST /v1/tokens`);
 there `region` may be left out and defaults to the project's default region.
+
+`client.tokens.revoke_all()` ends every token of the project issued so far, however it was made
+(`POST /v1/tokens/revoke-all`): a join with a token issued before `tokens_valid_from` is refused.
+Participants already connected stay; close their rooms to end those sessions too.
 
 Tokens are EdDSA (Ed25519) JWTs. The signing key is not the API secret but an Ed25519 key derived
 from it: `key_material = HMAC-SHA256(secret, "rtc-token-v1")` (`derive_token_key_material`), then the
@@ -219,8 +223,8 @@ A failed call is retried up to `max_retries` times (default 2, so at most 3 atte
   than 60 seconds it raises `RateLimitError` at once instead of blocking. Without `Retry-After`, or
   with `0`, it waits as for a 5xx (below).
 - **5xx, network errors and timeouts** are retried only for calls that are safe to repeat: every
-  `GET`, `DELETE` and `PATCH`, plus `tokens.create` and `participants.mute`. They wait
-  0.5 s, 1 s, 2 s, ... (capped at 8 s) with random jitter.
+  `GET`, `DELETE` and `PATCH`, plus `tokens.create`, `tokens.revoke_all` and `participants.mute`.
+  They wait 0.5 s, 1 s, 2 s, ... (capped at 8 s) with random jitter.
 - `webhooks.create`, `rotate_secret`, `test` and `resend_delivery` are **never** retried after a 5xx
   or a network error, because the first attempt may have been applied. If one of them fails that
   way, check the state (`webhooks.list()`) before repeating it.

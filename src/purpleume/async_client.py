@@ -220,6 +220,9 @@ class AsyncTokens(_Resource):
             )  # fmt: skip
         )
 
+    async def revoke_all(self) -> m.TokensRevoked:
+        return await self._c._run(ops.revoke_all_tokens())
+
 
 class AsyncRegions(_Resource):
     async def list(self) -> List[m.Region]:

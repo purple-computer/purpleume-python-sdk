@@ -305,6 +305,19 @@ class TokenResponse:
 
 
 @dataclass(frozen=True)
+class TokensRevoked:
+    """Result of ``POST /v1/tokens/revoke-all``: a token whose ``iat`` is
+    before ``tokens_valid_from`` is refused."""
+
+    tokens_valid_from: _dt.datetime
+    raw: JSON = _raw()
+
+    @classmethod
+    def from_dict(cls, d: JSON) -> "TokensRevoked":
+        return cls(tokens_valid_from=_time(d, "tokensValidFrom"), raw=d)
+
+
+@dataclass(frozen=True)
 class RegionModeration:
     """``mode`` is ``local``, ``remote`` (frames analysed in ``processed_in``) or ``none``."""
 
